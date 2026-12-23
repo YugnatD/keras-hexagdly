@@ -1,6 +1,7 @@
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _version
 
+from .continual import FrameHistory, reset_history, to_continual
 from .layers import (
     AvgPool2d,
     Conv2d,
@@ -18,13 +19,17 @@ __all__ = [
     "Conv2d_CustomKernel",
     "Conv3d",
     "Conv3d_CustomKernel",
+    "FrameHistory",
     "MaxPool2d",
     "MaxPool3d",
+    "reset_history",
     "ring_maps_2d",
+    "to_continual",
 ]
 
 
 _QUANTIZED_NAMES = (
+    "PowerOfTwo",
     "QAvgPool2d",
     "QConv2d",
     "QConv2d_CustomKernel",
@@ -41,6 +46,7 @@ _QUANTIZED_NAMES = (
 # are not in __all__ either: `from keras_hexagdly import *` must not depend on hgq2.
 try:
     from .quantized import (  # noqa: F401
+        PowerOfTwo,
         QAvgPool2d,
         QConv2d,
         QConv2d_CustomKernel,

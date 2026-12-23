@@ -191,6 +191,23 @@ def _mapped_inputs(layer, tensor_map):
         ) from None
 
 
+def _copy_layer(layer, built=True):
+    """A new layer of the same class and config (through Keras serialization, which also handles
+    HGQ2's own layers, whose ``get_config`` holds objects). Keras also writes the input shape there,
+    and the copy has its variables at once; not with ``built=False``, for other input shapes."""
+    try:
+        serialized = keras.saving.serialize_keras_object(layer)
+        if not built:
+            serialized.pop("build_config", None)
+        return keras.saving.deserialize_keras_object(serialized)
+    except (ValueError, TypeError):
+        if layer.weights:
+            raise
+        # a layer without weights that cannot be rebuilt from its config (a Lambda: the
+        # deserialization refuses Python functions): nothing to copy, the layer is reused
+        return layer
+
+
 def _stacklevel_outside_package():
     """``stacklevel`` of the first caller that is not inside keras_hexagdly (the user's line).
 

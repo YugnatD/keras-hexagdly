@@ -722,7 +722,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
     static const unsigned strategy     = nnet::{strategy};
     static const bool     dataflow     = {dataflow};
     static const unsigned n_pixels     = {n_pixels};
-    static const unsigned n_partitions = {n_partitions};{window_members}
+    static const unsigned n_partitions = {n_partitions};{window_members}{history_members}
     static const bool     folded       = {folded};
     static const unsigned reuse_factor = {reuse};
     // io_parallel multiplier budget: n_pixels output pixels are computed per
@@ -753,6 +753,11 @@ hex_conv_linebuffer_function_template = (
 )
 hex_conv_linebuffer_stream_function_template = (
     "nnet::hex_conv_linebuffer_stream<{input_t}, {mac_weights_t}, {mac_bias_t}, "
+    "{output_t}, {config}>({input}, w{index}, b{index}, {output});"
+)
+
+hex_conv_history_function_template = (  # with the depth stage that _register_history_fusion took in
+    "nnet::hex_conv_history<{input_t}, {mac_weights_t}, {mac_bias_t}, "
     "{output_t}, {config}>({input}, w{index}, b{index}, {output});"
 )
 
@@ -788,6 +793,11 @@ class HexConvLineBufferConfigTemplate(LayerConfigTemplate):
         params["row_map_vals"] = _int_csv(node.get_attr("row_map_data"))
         _indices_params(node, params)
         _window_params(node, params)
+        params["history_members"] = "".join(
+            f"\n    static const unsigned {key:<12} = {node.attributes[key]};"
+            for key in ("n_history", "n_depth_in", "depth_size", "depth_stride")
+            if node.attributes.get("n_history", 0)
+        )
         off_even = node.get_attr("off_even_data")
         off_odd = node.get_attr("off_odd_data")
         params["off_even_vals"] = _int_pairs_csv(off_even)
@@ -814,7 +824,8 @@ class HexConvLineBufferFunctionTemplate(FunctionCallTemplate):
         super().__init__(
             HHexConvLineBuffer,
             include_header=hex_conv_linebuffer_include_list
-            + hex_conv_linebuffer_stream_include_list,
+            + hex_conv_linebuffer_stream_include_list
+            + ["nnet_utils/nnet_hex_conv_history.h"],
         )
         self.template = hex_conv_linebuffer_function_template
         self.template_stream = hex_conv_linebuffer_stream_function_template
@@ -831,6 +842,8 @@ class HexConvLineBufferFunctionTemplate(FunctionCallTemplate):
         params["output"] = node.get_output_variable().name
         if _is_stream(node):
             return self.template_stream.format(**params)
+        if node.attributes.get("n_history", 0):
+            return hex_conv_history_function_template.format(**params)
         return self.template.format(**params)
 
 
@@ -992,6 +1005,10 @@ class HexPoolLineBufferFunctionTemplate(FunctionCallTemplate):
 # Depth stage of the 3D layers (HexDepthStack / HexDepthPool).
 # See nnet_hex_depth_stream.h: a delay line of depth_size - 1 frames in front of
 # the 2D kernel, which then runs on n_frames = n_depth_out frames.
+#
+# In a continual model (keras_hexagdly.to_continual), the depth stage keeps n_history frames
+# from one call to the next (nnet_hex_depth.h, io_parallel only); FrameHistory is that memory
+# alone, in front of a layer that reads the whole clip.
 # ---------------------------------------------------------------------------
 
 
@@ -1005,12 +1022,19 @@ class _HHexDepth(Layer):
         Attribute("in_height"),
         Attribute("in_width"),
         Attribute("n_chan"),
+        Attribute("n_history", default=0),
     ]
     _stacks = True  # output channels: depth_size * n_chan (stack) or n_chan (pool)
 
     def initialize(self):
         _require_registered_backend(self)
         a = self.attributes
+        if a["n_history"] and self.model.config.get_config_value("IOType") == "io_stream":
+            raise NotImplementedError(
+                f"{self.name}: a continual model (to_continual) is only exported with "
+                "io_type='io_parallel', where a packet is read in one cycle. In io_stream, export "
+                "the clip model: its depth stage already keeps the frames of the clip."
+            )
         n_out = a["n_chan"] * (a["depth_size"] if self._stacks else 1)
         self.add_output_variable(shape=[a["n_depth_out"], a["in_height"], a["in_width"], n_out])
 
@@ -1025,19 +1049,31 @@ class HHexDepthPool(_HHexDepth):
     _stacks = False
 
 
+class HHexFrameHistory(_HHexDepth):
+    """hls4ml IR node for FrameHistory: every frame of the history and of the packet."""
+
+    _stacks = False
+
+
 class HexDepthStackHandler(KerasV3LayerHandler):
     handles = ("keras_hexagdly.hex_gather.HexDepthStack",)
     _class_name = "HHexDepthStack"
 
     def handle(self, layer, in_tensors, out_tensors):
+        if len(in_tensors[0].shape) != 5:
+            raise NotImplementedError(
+                f"{layer.name}: only a (frames, height, width, channels) tensor can be exported, "
+                f"got {tuple(in_tensors[0].shape[1:])}."
+            )
         d_in, height, width, n_chan = (int(v) for v in in_tensors[0].shape[1:])
         return {
             "class_name": self._class_name,
             "n_depth_in": d_in,
             "n_depth_out": int(out_tensors[0].shape[1]),
-            "depth_size": int(layer.depth_size),
-            "depth_stride": int(layer.depth_stride),
+            "depth_size": int(getattr(layer, "depth_size", 1)),
+            "depth_stride": int(getattr(layer, "depth_stride", 1)),
             "pad_front": int(getattr(layer, "pad_front", 0)),
+            "n_history": int(getattr(layer, "history", 0)),
             "in_height": height,
             "in_width": width,
             "n_chan": n_chan,
@@ -1049,6 +1085,11 @@ class HexDepthPoolHandler(HexDepthStackHandler):
     _class_name = "HHexDepthPool"
 
 
+class FrameHistoryHandler(HexDepthStackHandler):
+    handles = ("keras_hexagdly.continual.FrameHistory",)
+    _class_name = "HHexFrameHistory"
+
+
 hex_depth_config_template = """\
 struct config{index} : nnet::hex_depth_config {{
     static const unsigned n_depth_in   = {n_depth_in};
@@ -1056,12 +1097,13 @@ struct config{index} : nnet::hex_depth_config {{
     static const unsigned depth_size   = {depth_size};
     static const unsigned depth_stride = {depth_stride};
     static const unsigned pad_front    = {pad_front};
+    static const unsigned n_history    = {n_history};
     static const unsigned n_pix        = {n_pix};
     static const unsigned n_chan       = {n_chan};
 }};\n"""
 
 hex_depth_function_template = (
-    "nnet::hex_depth_{kind}<{input_t}, {output_t}, {config}>({input}, {output});"
+    "nnet::hex_{kind}<{input_t}, {output_t}, {config}>({input}, {output});"
 )
 hex_depth_include_list = ["nnet_utils/nnet_hex_depth.h", "nnet_utils/nnet_hex_depth_stream.h"]
 
@@ -1077,6 +1119,7 @@ class _HexDepthConfigTemplate(LayerConfigTemplate):
         params = self._default_config_params(node)
         for a in ("n_depth_in", "n_depth_out", "depth_size", "depth_stride", "pad_front", "n_chan"):
             params[a] = node.attributes[a]
+        params["n_history"] = node.attributes["n_history"]
         params["n_pix"] = node.attributes["in_height"] * node.attributes["in_width"]
         return self.template.format(**params)
 
@@ -1090,8 +1133,13 @@ class _HexDepthFunctionTemplate(FunctionCallTemplate):
         self.template = hex_depth_function_template
 
     def format(self, node):
+        kind = self._kind
+        if _is_stream(node):
+            kind += "_stream"
+        elif node.attributes["n_history"] and kind != "frame_history":
+            kind += "_history"
         return self.template.format(
-            kind=self._kind + ("_stream" if _is_stream(node) else ""),
+            kind=kind,
             config=f"config{node.index}",
             input_t=node.get_input_variable(node.inputs[0]).type.name,
             output_t=node.get_output_variable().type.name,
@@ -1108,14 +1156,23 @@ class HexDepthPoolConfigTemplate(_HexDepthConfigTemplate):
     _node_class = HHexDepthPool
 
 
+class FrameHistoryConfigTemplate(_HexDepthConfigTemplate):
+    _node_class = HHexFrameHistory
+
+
 class HexDepthStackFunctionTemplate(_HexDepthFunctionTemplate):
     _node_class = HHexDepthStack
-    _kind = "stack"
+    _kind = "depth_stack"
 
 
 class HexDepthPoolFunctionTemplate(_HexDepthFunctionTemplate):
     _node_class = HHexDepthPool
-    _kind = "pool"
+    _kind = "depth_pool"
+
+
+class FrameHistoryFunctionTemplate(_HexDepthFunctionTemplate):
+    _node_class = HHexFrameHistory
+    _kind = "frame_history"
 
 
 class HHexPoolLineBuffer3D(Layer):
@@ -1580,12 +1637,21 @@ def _register_bit_exact_kif():
         shape = _grid_shape(a.get("n_frames", 1), a["out_height"], a["out_width"], a["n_chan"])
         return tuple(g.max(axis=1).astype(np.int16).reshape(shape) for g in (kg, ig, fg))
 
+    def with_history(layer, arr):
+        """(n_history + D_in, H, W, C): a frame of the history was an input frame of a packet
+        before (or zero, which every type holds)."""
+        a = layer.attributes
+        d_in, history = a["n_depth_in"], a.get("n_history", 0)
+        arr = np.asarray(arr).reshape(d_in, a["in_height"], a["in_width"], a["n_chan"])
+        return arr[(np.arange(history + d_in) - history) % d_in]
+
     def depth_taps(layer, arr):
         """(depth_size, D_out, H, W, C): the frames each output frame is made of (0 outside)."""
         a = layer.attributes
         dk, ds, front = a["depth_size"], a["depth_stride"], a["pad_front"]
-        d_in, d_out = a["n_depth_in"], a["n_depth_out"]
-        arr = np.asarray(arr).reshape(d_in, a["in_height"], a["in_width"], a["n_chan"])
+        d_out = a["n_depth_out"]
+        arr = with_history(layer, arr)
+        d_in = arr.shape[0]
         back = max(0, (d_out - 1) * ds + dk - front - d_in)
         padded = np.pad(arr, [(front, back), (0, 0), (0, 0), (0, 0)])
         span = (d_out - 1) * ds + 1
@@ -1602,6 +1668,11 @@ def _register_bit_exact_kif():
     def _(layer):
         kifs = bit_exact.get_input_kifs(layer)[0]
         return tuple(depth_taps(layer, x).max(axis=0).astype(np.int16) for x in kifs)
+
+    @produce.register(HHexFrameHistory)
+    def _(layer):
+        kifs = bit_exact.get_input_kifs(layer)[0]
+        return tuple(with_history(layer, x).astype(np.int16) for x in kifs)
 
 
 _MIN_HLS4ML = (1, 3, 0)
@@ -1630,21 +1701,27 @@ def _infer_conv_precision(opt, node, types_to_infer):
     """The types of a hex convolution left to ``auto``: its result gets the accumulator type.
 
     That is what hls4ml does for its own convolutions, whose accumulator and result share one type.
-    The weights and the bias get the model default, as theirs do without a quantizer.
+    The weights and the bias get the model default, as theirs do without a quantizer. Weights that
+    are all 0 or 1 (the ring sums of a continual model) get one bit.
     """
     inferred = []
+    to_precision = node.model.config.backend.convert_precision_string
     for name in ("mac_weights_t", "mac_bias_t"):  # first: the accumulator is sized from them
         if name in types_to_infer:
             opt._infer_default_type(node, name)
+            if (
+                name == "mac_weights_t"
+                and np.isin(node.get_weights("mac_weights").data, (0, 1)).all()
+            ):
+                node.types[name].name = f"{node.name}_{name}"
+                node.types[name].precision = to_precision("ap_ufixed<1,1>")
             inferred.append(name)
     wanted = [name for name in ("accum_t", "result_t") if name in types_to_infer]
     if not wanted:
         return inferred
     n_terms = node.get_attr("k") * node.get_attr("n_chan")
     try:
-        precision = node.model.config.backend.convert_precision_string(
-            _accum_type_str(node, n_terms)
-        )
+        precision = to_precision(_accum_type_str(node, n_terms))
     except Exception:
         precision = None
     if getattr(precision, "integer", None) is None:
@@ -1741,6 +1818,7 @@ def _register_result_precision():
             "HHexPoolLineBuffer3D",
             "HHexDepthStack",
             "HHexDepthPool",
+            "HHexFrameHistory",
         ):
             if "result_t" in types_to_infer:
                 matching(node, ["result_t"])
@@ -1821,6 +1899,63 @@ def _register_quantizer_merge():
     flow.insert(position, name)
 
 
+_MAX_AP_INT_BITS = 1024  # AP_INT_MAX_W of Vitis HLS, the widest ap_uint
+
+
+def _register_history_fusion():
+    """One node for the depth stage and the convolution of a continual ``Conv3d``.
+
+    When every output pixel is computed at once, in one cycle, ``nnet_hex_conv_history.h`` keeps
+    the frames of a pixel in one word instead of a variable per value: the time and the memory that
+    Vitis HLS needs grow with the square of the number of variables. The types are settled by then,
+    and the values the same. Left as two kernels: a convolution that takes several cycles, a depth
+    stage whose values are read elsewhere or were given another type than its input, and a pixel
+    whose frames do not fit in the widest ``ap_uint``.
+    """
+    try:
+        from hls4ml.model.flow.flow import get_flow
+        from hls4ml.model.optimizer import ModelOptimizerPass, register_pass
+
+        flow = get_flow("vivado:optimize").optimizers  # Vitis and VivadoAccelerator run it too
+        position = flow.index("infer_precision_types") + 1
+    except (ImportError, AttributeError, ValueError, KeyError):
+        return  # the two kernels do the same
+    name = "hex_fuse_history"
+    if name in flow:
+        return
+
+    def fuse(model):
+        if model.config.get_config_value("IOType") != "io_parallel":
+            return True
+        for depth in list(model.graph.values()):
+            if not isinstance(depth, HHexDepthStack) or not depth.attributes["n_history"]:
+                continue
+            tensor = depth.outputs[0]
+            readers = [node for node in model.graph.values() if tensor in node.inputs]
+            if len(readers) != 1 or tensor in model.outputs or depth.attributes["pad_front"]:
+                continue
+            [conv] = readers
+            before = depth.get_input_variable().type.precision
+            frames = depth.attributes["n_history"] + depth.attributes["n_depth_in"]
+            if (
+                not isinstance(conv, HHexConvLineBuffer)
+                or before != depth.get_output_variable().type.precision
+                or frames * depth.attributes["n_chan"] * before.width > _MAX_AP_INT_BITS
+                or model.config.get_reuse_factor(conv) != 1
+                or _choose_parallelization(conv, _n_output_pixels(conv)) != _n_output_pixels(conv)
+            ):
+                continue
+            for key in ("n_history", "n_depth_in", "depth_size", "depth_stride"):
+                conv.set_attr(key, depth.attributes[key])
+            conv.inputs = [depth.inputs[0]]
+            del model.output_vars[tensor]
+            del model.graph[depth.name]
+        return True  # done: hls4ml does not run it again on this model
+
+    register_pass(name, ModelOptimizerPass(name, fuse))
+    flow.insert(position, name)
+
+
 def _require_registered_backend(node):
     """Stop the conversion for a backend that does not know the hex layers.
 
@@ -1863,11 +1998,13 @@ def register_hex_gather_layers(backend_name=None):
         hls4ml.model.layers.register_layer("HHexPoolLineBuffer3D", HHexPoolLineBuffer3D)
         hls4ml.model.layers.register_layer("HHexDepthStack", HHexDepthStack)
         hls4ml.model.layers.register_layer("HHexDepthPool", HHexDepthPool)
+        hls4ml.model.layers.register_layer("HHexFrameHistory", HHexFrameHistory)
 
         _register_bit_exact_kif()
         _register_result_precision()
         _register_pipeline_style()
         _register_quantizer_merge()
+        _register_history_fusion()
         _registered = True
 
     known = {name.lower(): name for name in _KNOWN_BACKENDS}
@@ -1906,6 +2043,7 @@ _CONFIG_TEMPLATES = (
     HexPoolLineBuffer3DConfigTemplate,
     HexDepthStackConfigTemplate,
     HexDepthPoolConfigTemplate,
+    FrameHistoryConfigTemplate,
 )
 _FUNCTION_TEMPLATES = (
     HexConvLineBufferFunctionTemplate,
@@ -1914,6 +2052,7 @@ _FUNCTION_TEMPLATES = (
     HexPoolLineBuffer3DFunctionTemplate,
     HexDepthStackFunctionTemplate,
     HexDepthPoolFunctionTemplate,
+    FrameHistoryFunctionTemplate,
 )
 
 
@@ -1936,6 +2075,7 @@ def _register_sources(backend):
         "nnet_hex_pool_linebuffer_3d_stream.h",
         "nnet_hex_depth.h",
         "nnet_hex_depth_stream.h",
+        "nnet_hex_conv_history.h",
     ):
         p = here / fname
         if p.exists():

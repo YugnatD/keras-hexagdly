@@ -12,6 +12,7 @@ the whole gathered tensor. A worked example, from training to RTL co-simulation:
 - [Dataflow mode: lower latency, more LUT](#dataflow-mode-lower-latency-more-lut)
 - [`io_parallel`, for small grids](#io_parallel-for-small-grids)
 - [3D layers](#3d-layers)
+- [Continual mode: one frame at a time](#continual-mode-one-frame-at-a-time)
 - [Accumulator width](#accumulator-width)
 - [Other backends and split models](#other-backends-and-split-models)
 - [Checking the RTL](#checking-the-rtl)
@@ -204,6 +205,63 @@ tensor are refused by hls4ml itself. Activations, `Add`, `Flatten` and `Reshape`
 are fine: reshape to `(D*H, W, C)` or flatten first, or fold the normalization
 into the convolution before it.
 
+## Continual mode: one frame at a time
+
+`to_continual(model)` turns a 3D model made for clips into one that reads a stream, one packet of frames (one frame by
+default) per call. Its export is a firmware that keeps the older frames in registers from one call to the next, for a
+trigger that has to take a frame per clock cycle. It is for **`io_parallel` only**, hence for small grids:
+
+```python
+frozen, types = hgly.freeze(model)  # a quantized model first: the frames are kept after the input quantizer
+stream = hgly.to_continual(frozen)
+hls_ready = patch_model_for_hls(stream)
+
+config = hls4ml.utils.config_from_keras_model(hls_ready, granularity="name", backend="Vitis")
+for layer in config["LayerName"].values():
+    layer.update(ReuseFactor=1, ParallelizationFactor=24 * 24)  # every pixel at once: a frame per cycle
+```
+
+- **`ParallelizationFactor` at the number of output pixels or more, on every hex layer, gives one packet per cycle.**
+  With less, a packet takes `ReuseFactor * pixels / ParallelizationFactor` cycles; `check_hls_config` says how many.
+- **An event is a packet of the stream.** The state stays between two events, and between two calls of
+  `hls_model.predict`: the C simulation goes on where it stopped. It starts at zero when the library is loaded, and in
+  the FPGA when it is configured. No reset clears it: ignore the first `stream.warmup_packets` outputs after a
+  break in the stream.
+- **With `share_neighbors`, what is kept is the sum over each ring**, computed once when the frame arrives. The export
+  of such a `Conv3d` is three layers: `<name>_ringsum`, `<name>_depth` (the frames) and `<name>_linebuffer` (the
+  weights). Their types are exact in the HGQ2 flow; without quantizers, `check_hls_config` gives the widths that `auto`
+  leads to, and the `result` type of `<name>_ringsum` is the one to limit first: it is the one kept for every frame.
+- **At a packet per cycle, `<name>_depth` and `<name>_linebuffer` become one kernel** during the conversion, with the
+  frames of a pixel in one word: `<name>_depth` is then not in the converted model. It is what makes a 24x24 grid
+  possible: with a variable per value, Vitis HLS took more than 11 GB and had not begun to schedule after a
+  quarter of an hour. The frames kept for a pixel, with those of the packet, must fit in 1024 bits; beyond, the two
+  kernels stay apart.
+
+Measured on `Conv3d(filters, (5, 1), share_neighbors="ring", use_bias=False)`, 4-bit input, one frame per cycle at
+4 ns: counts of Vivado 2024.2 on an Artix-7 (`xc7a200tfbg676-3`), the core alone, routed unless said otherwise. The
+RTL co-simulation gave the values of the Keras model on 40 consecutive frames, in every row:
+
+| pixels | filters | weights | LUT | FF | DSP | latency (cycles) | slack (ns) |
+|---|---|---|---|---|---|---|---|
+| 144 | 1 | ±2^-k | 11 890 | 26 121 | 0 | 4 | +0.084 |
+| 144 | 4 | ±2^-k | 40 162 | 75 381 | 0 | 6 | +0.095 |
+| 144 | 4 | 5 bits | 69 891 | 120 238 | 288 | 7 | +0.038 (`clock_uncertainty="40%"`) |
+| 432 | 1 | ±2^-k | 39 387 | 116 057 | 0 | 6 | +0.103 |
+| 432 | 2 | ±2^-k | 62 644 | 98 740 | 0 | 4 | +0.046 |
+| 432 | 4 | ±2^-k | 123 143 | 235 985 | 0 | 6 | synthesis only: too large for this part |
+
+- **Weights that are powers of two cost no multiplier**, and take a little over half the LUTs of 5-bit ones.
+  [`PowerOfTwo`](quantization.md#weights-that-are-powers-of-two) trains them.
+- **The LUTs that Vitis HLS estimates are about three to four times what Vivado finds** for these designs: judge the
+  size after Vivado.
+- **The slowest paths are mostly wires.** The figures above need the stronger directives of Vivado (`place_design
+  -directive ExtraNetDelay_high`, then `phys_opt_design` and `route_design -directive AggressiveExplore`), except the
+  one with 2 filters. When the timing still fails, give `clock_uncertainty="40%"` to `convert_from_keras_model` (27% by
+  default): Vitis HLS puts less logic between two registers, for some 20 % more registers here.
+- The number of registers does not follow the number of filters: Vitis HLS chooses the depth of the pipeline.
+- A co-simulation opens a file per port. Beyond 1024 ports, raise the limit first (`ulimit -n 65536`), or it stops on
+  `Error on TV file`.
+
 ## Accumulator width
 
 The accumulator of an exported hex convolution keeps, by default, the fractional bits of the finer of the
@@ -280,4 +338,5 @@ In `io_stream`, three parts stitched this way gave the values of Keras in RTL si
 A C simulation can be right and the RTL wrong. Run the co-simulation of hls4ml (`build(cosim=True, validation=True)`)
 on a design before relying on it, with several different events, and give **both** `input_data_tb` and
 `output_data_tb` to `convert_from_keras_model`: with the inputs alone, hls4ml's test bench simulates zeros.
-`tests/smoke_cosim_dataflow.py` does it on a small network (needs Vitis HLS), for the kernels of both `io_type`s.
+`tests/smoke_cosim_dataflow.py` does it on a small network (needs Vitis HLS), for the kernels of both `io_type`s, and
+with `--continual` for a network that keeps frames from one event to the next.

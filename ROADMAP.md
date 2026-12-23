@@ -154,6 +154,11 @@ is what the quantization notebook does in six cells.
   untested in 3D, and `BatchNormalization` / `Concatenate` on a `(D, H, W, C)` tensor are refused because
   hls4ml 1.3.0 mishandles them. The former whole-frame kernels (`nnet_hex_*_linebuffer_3d_stream.h`) are no
   longer produced and stay only so that old models load.
+* **Continual mode** (0.7.3): exported in `io_parallel` only, and no signal of the firmware clears the frames it keeps.
+  One `(5, 1)` layer with shared weights was placed and routed at 4 ns on an Artix-7 200T, with 1 and 4 filters over 144
+  pixels; 8 filters filled the part and missed the timing (-0.8 ns), and were not tried on a larger one.
+* **`PowerOfTwo`** (0.7.3): one power per weight. A sum of two (3/4 = 1 - 1/4) would come closer to a float weight for
+  one more addition; not tried. Its loss of accuracy was measured on imitated filters only, not on a real task.
 * **Mixed precision** is not supported by HGQ2 on the TensorFlow backend.
 * **ReLU in hls4ml 1.3**: a `keras.layers.ReLU` becomes `nnet::thresholded_relu` with a threshold of type
   `ap_ufixed<2,32>` (the bit-exact flow's fallback for a zero parameter); the comparison `in > theta` is then true

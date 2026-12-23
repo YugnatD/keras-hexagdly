@@ -100,6 +100,7 @@ import keras
 import numpy as np
 
 import keras_hexagdly as hgly
+from keras_hexagdly.continual import FrameHistory
 from keras_hexagdly.indexed import (
     build_neighbor_table,
     build_neighbor_table_3d,
@@ -396,7 +397,7 @@ def _maxpool2d_linebuffer(layer, x):
     )(x)
 
 
-def _conv3d_linebuffer(layer, x):
+def _conv3d_linebuffer(layer, x, history=0):
     """Conv3d -> HexDepthStack + HexConvLineBuffer (linebuffer strategy).
 
     A 3D convolution over (depth window, hex neighbourhood) is a 2D hex convolution over
@@ -406,11 +407,15 @@ def _conv3d_linebuffer(layer, x):
     Conv2d exports to, runs on each output frame with the kernel laid out as
     (K or rings, depth_size*Cin, Cout). Hex stride, depth stride and depth padding are all
     supported: they belong to one stage or the other.
+
+    ``history``: the frames of the stream that the depth stage keeps from one packet to the
+    next, for a continual model (see continual.py). With shared weights, what it keeps is then
+    not the frames but their ring sums (``_conv3d_from_ring_sums``).
     """
     from keras_hexagdly.hex_gather import HexConvLineBuffer, HexDepthStack
 
     H, W = int(x.shape[2]), int(x.shape[3])
-    nbr, cells, (_, H_out, W_out) = build_neighbor_table_3d(layer, int(x.shape[1]), H, W)
+    nbr, cells, (_, H_out, W_out) = build_neighbor_table_3d(layer, int(x.shape[1]) + history, H, W)
     bias = layer.bias_tensor.numpy() if layer.use_bias else None
 
     if layer.share_neighbors:
@@ -419,6 +424,10 @@ def _conv3d_linebuffer(layer, x):
     else:
         weights = get_cell_weights_3d(layer, cells)  # (D_kernel, K, Cin, Cout)
         ring_idx = None
+    if history and layer.share_neighbors and len(cells) > weights.shape[1]:
+        return _conv3d_from_ring_sums(
+            layer, x, history, weights, bias, (nbr, ring_idx), (H, W), (H_out, W_out)
+        )
     # (D_kernel, rows, Cin, Cout) -> (rows, D_kernel*Cin, Cout): channel d*Cin + c of the
     # stacked frames is channel c of depth tap d (the order HexDepthStack writes them in).
     dk, rows, cin, cout = weights.shape
@@ -431,6 +440,7 @@ def _conv3d_linebuffer(layer, x):
         depth_stride=layer.depth_stride,
         pad_front=pad_front,
         pad_back=pad_back,
+        history=history,
         name=f"{layer.name}_depth",
     )(x)
     return HexConvLineBuffer(
@@ -447,21 +457,73 @@ def _conv3d_linebuffer(layer, x):
     )(stacked)
 
 
-def _maxpool3d_linebuffer(layer, x):
+def _conv3d_from_ring_sums(layer, x, history, weights, bias, table, grid_in, grid_out):
+    """A Conv3d with shared weights, in a continual model: each frame is summed over the rings
+    once, when it arrives, and it is the ring sums that are kept.
+
+    A kernel of depth_size taps adds up the neighbors of each frame depth_size times, once per
+    tap: the weights differ, the sums do not. Three layers:
+
+      HexConvLineBuffer  ``_ringsum``    the sum over each ring, frame by frame (weights 0 and 1):
+                                         channel g*Cin + c is ring g of input channel c
+      HexDepthStack      ``_depth``      the history, and the depth_size taps side by side
+      HexConvLineBuffer  ``_linebuffer`` one product per tap, ring and channel, on the pixel alone
+
+    For the 7 pixels of one ring and 5 taps, that is 14 additions per output pixel instead of 34,
+    for a history of (centre, sum of 6) instead of (centre).
+    """
+    from keras_hexagdly.hex_gather import HexConvLineBuffer, HexDepthStack
+
+    nbr, ring_idx = table
+    (H, W), (H_out, W_out) = grid_in, grid_out
+    dk, rings, cin, cout = weights.shape
+    pick = np.zeros((rings, cin, rings * cin), dtype=np.float32)
+    for g in range(rings):
+        for c in range(cin):
+            pick[g, c, g * cin + c] = 1.0
+    sums = HexConvLineBuffer(
+        neighbor_idx=nbr,
+        H=H,
+        W=W,
+        stride=layer.hexbase_stride,
+        H_out=H_out,
+        W_out=W_out,
+        weights_array=pick,
+        ring_idx=ring_idx,
+        name=f"{layer.name}_ringsum",
+    )(x)
+    stacked = HexDepthStack(
+        depth_size=layer.depth_size,
+        depth_stride=layer.depth_stride,
+        history=history,
+        name=f"{layer.name}_depth",
+    )(sums)
+    return HexConvLineBuffer(
+        neighbor_idx=np.arange(H_out * W_out, dtype=np.int32)[:, None],
+        H=H_out,
+        W=W_out,
+        weights_array=np.asarray(weights).reshape(1, dk * rings * cin, cout),
+        bias=bias,
+        name=f"{layer.name}_linebuffer",
+    )(stacked)
+
+
+def _maxpool3d_linebuffer(layer, x, history=0):
     """MaxPool3d -> HexDepthPool + HexPoolLineBuffer (linebuffer strategy).
 
     The max over the depth window (HexDepthPool, per pixel) and the max over the hex
     neighbourhood (the 2D pooling layer, run on each output frame) commute. Any hex
-    stride, depth size and depth stride.
+    stride, depth size and depth stride. ``history``: see ``_conv3d_linebuffer``.
     """
     from keras_hexagdly.hex_gather import HexDepthPool, HexPoolLineBuffer
 
     H, W = int(x.shape[2]), int(x.shape[3])
-    nbr, cells, (_, H_out, W_out) = build_neighbor_table_3d(layer, int(x.shape[1]), H, W)
+    nbr, cells, (_, H_out, W_out) = build_neighbor_table_3d(layer, int(x.shape[1]) + history, H, W)
 
     pooled = HexDepthPool(
         depth_size=layer.depth_size,
         depth_stride=layer.depth_stride,
+        history=history,
         name=f"{layer.name}_depth",
     )(x)
     return HexPoolLineBuffer(
@@ -475,6 +537,12 @@ def _maxpool3d_linebuffer(layer, x):
     )(pooled)
 
 
+def _frame_history(layer, x):
+    """FrameHistory -> a new one: the exported model keeps its own frames, or running it would
+    advance the stream of the model it was made from."""
+    return FrameHistory(layer.history, name=layer.name)(x)
+
+
 _STRATEGIES = ("linebuffer", "folded")
 
 # linebuffer: fused single-layer conv (line-buffer HLS kernel in io_stream),
@@ -484,6 +552,7 @@ _REPLACEMENTS_LINEBUFFER = {
     hgly.MaxPool2d: _maxpool2d_linebuffer,
     hgly.Conv3d: _conv3d_linebuffer,
     hgly.MaxPool3d: _maxpool3d_linebuffer,
+    FrameHistory: _frame_history,
 }
 
 # folded: the most direct transcription of the maths, kept as an INDEPENDENT
@@ -494,6 +563,7 @@ _REPLACEMENTS_FOLDED = {
     hgly.MaxPool2d: _maxpool2d_replacement,
     hgly.Conv3d: _conv3d_replacement,
     hgly.MaxPool3d: _maxpool3d_replacement,
+    FrameHistory: _frame_history,
 }
 
 
@@ -614,6 +684,24 @@ def _is_plain_relu(layer):
     )
 
 
+def _histories_to_merge(model):
+    """The ``FrameHistory`` layers read by one 3D layer only, and that layer: ``{id: frames}``."""
+    readers = {}
+    for layer, inputs, _ in _graph_nodes(model):
+        for tensor in inputs:
+            readers.setdefault(id(tensor), []).append(layer)
+    exits = {id(t) for t in model.outputs}
+    held = {}
+    for layer in model.layers:
+        if not isinstance(layer, FrameHistory) or id(layer.output) in exits:
+            continue
+        after = readers.get(id(layer.output), [])
+        if len(after) == 1 and isinstance(after[0], (hgly.Conv3d, hgly.MaxPool3d)):
+            if getattr(after[0], "depth_padding", "valid") == "valid":
+                held[id(layer)] = held[id(after[0])] = layer.history
+    return held
+
+
 def _all_layers(model):
     """The layers of ``model`` and, recursively, those of the models nested in it."""
     for layer in model.layers:
@@ -727,6 +815,10 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
             "keras.ops.relu(x), keras.layers.GlobalAveragePooling2D()(x) for a mean over the grid."
         )
 
+    # A continual model: the history in front of a 3D layer becomes part of its depth stage, which
+    # stores the same frames (or their ring sums) and reads them side by side.
+    held = _histories_to_merge(model) if strategy == "linebuffer" else {}
+
     # Map from original tensor id -> replacement tensor.
     tensor_map = {id(t): t for t in model.inputs}
 
@@ -751,8 +843,10 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
         fn = replacements.get(type(layer))
         if fn is None:
             fn = next((f for cls, f in replacements.items() if isinstance(layer, cls)), None)
-        if fn is not None:
-            y = fn(layer, x)
+        if id(layer) in held and isinstance(layer, FrameHistory):
+            y = x  # done by the layer that reads it
+        elif fn is not None:
+            y = fn(layer, x, history=held[id(layer)]) if id(layer) in held else fn(layer, x)
             # Replacements are rebuilt from the layer's weights and geometry
             # only, so a fused activation has to be put back explicitly or it
             # would silently vanish from the exported model.
@@ -807,7 +901,13 @@ _MAX_MAC_BLOCK = 512
 # after logic synthesis, 77,000 LUT and 104,000 FF, mostly the registers that hold the tensors.
 _MAX_PARALLEL_VALUES = 2048
 
-_HEX_HLS_LAYERS = ("HexConvLineBuffer", "HexPoolLineBuffer", "HexDepthStack", "HexDepthPool")
+_HEX_HLS_LAYERS = (
+    "HexConvLineBuffer",
+    "HexPoolLineBuffer",
+    "HexDepthStack",
+    "HexDepthPool",
+    "FrameHistory",
+)
 
 
 def _hex_mac_shape(layer):
@@ -975,6 +1075,11 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
             # a 3D layer: the type goes on what feeds its depth stage, which hands it on. Put on
             # the depth stage itself, the frames were stored unquantized in its delay line.
             source = source.input._keras_history.operation
+        if source.name == f"{conv.removesuffix('_linebuffer')}_ringsum":
+            _exact_ring_sums(layer_cfg, precision(source.name), source, input_type)
+            source = source.input._keras_history.operation
+        if type(source).__name__ == "FrameHistory":  # passes its input on, like a depth stage
+            source = source.input._keras_history.operation
         producer = source.name
         if producer in wanted and wanted[producer][0] != input_type:
             raise ValueError(
@@ -992,6 +1097,18 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
                 stacklevel=2,
             )
     return config
+
+
+def _exact_ring_sums(layer_cfg, mac, layer, input_type):
+    """The types of the ring sums of a continual layer (``_conv3d_from_ring_sums``): exact ones."""
+    signed = not str(input_type).strip().startswith(("ap_u", "u"))
+    integer, fraction = _parse_fixed(input_type)
+    largest = int(np.bincount(np.asarray(layer._ring_idx_init)).max())
+    integer += math.ceil(math.log2(largest))
+    kind = "ap_fixed" if signed else "ap_ufixed"
+    total = f"{kind}<{integer + fraction},{integer}>"
+    mac.update(mac_weights="ap_ufixed<1,1>", mac_bias="ap_ufixed<1,1>", result=total)
+    layer_cfg[layer.name]["AccumPrecision"] = total
 
 
 def _parse_fixed(precision):
@@ -1069,7 +1186,10 @@ def _accumulating_results(config, model):
                 accum = level["accum"]
         if accum:
             return _parse_fixed(accum) or default
-        weight = chosen(layer.name, ir_class, "mac_weights") or default
+        weight = chosen(layer.name, ir_class, "mac_weights")
+        if weight is None:
+            values = keras.ops.convert_to_numpy(layer.mac_weights)
+            weight = (1, 0) if np.isin(values, (0, 1)).all() else default
         bias = chosen(layer.name, ir_class, "mac_bias") or default
         terms = int(layer.neighbor_idx.shape[1]) * int(layer.mac_weights.shape[1])
         integer = weight[0] + source[0] + math.ceil(math.log2(terms))
@@ -1093,7 +1213,13 @@ def _accumulating_results(config, model):
     # layers that move or select values: their result has the type of their input
     passing = (keras.layers.Flatten, keras.layers.Reshape, keras.layers.Permute)
     pooling = (keras.layers.MaxPooling1D, keras.layers.MaxPooling2D)
-    hex_passing = ("HexPoolLineBuffer", "HexPoolLineBuffer3D", "HexDepthStack", "HexDepthPool")
+    hex_passing = (
+        "HexPoolLineBuffer",
+        "HexPoolLineBuffer3D",
+        "HexDepthStack",
+        "HexDepthPool",
+        "FrameHistory",
+    )
     native = (
         keras.layers.Dense,
         keras.layers.Conv1D,
@@ -1202,6 +1328,7 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
                 return section[key]
         return default
 
+    continual = any(getattr(layer, "history", 0) for layer in model.layers)
     if parallel:
         sizes = {
             layer.name: max(math.prod(t.shape[1:]) for t in (layer.input, layer.output))
@@ -1209,7 +1336,7 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
             if type(layer).__name__ in _HEX_HLS_LAYERS
         }
         large = {name: size for name, size in sizes.items() if size > _MAX_PARALLEL_VALUES}
-        if large:
+        if large and not continual:
             issues.append(
                 "io_parallel holds every tensor in registers, and these layers read or write "
                 f"more than {_MAX_PARALLEL_VALUES} values: "
@@ -1217,6 +1344,32 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
                 + ". The C synthesis takes very long or fails, and the logic that selects the "
                 "neighbors grows with the grid: use io_type='io_stream'."
             )
+
+    if parallel and continual:
+        # a continual model: what matters is how often it takes a packet
+        slow = {}
+        for layer in model.layers:
+            if _hex_mac_shape(layer) is None:
+                continue
+            pixels = math.prod(layer.output.shape[1:-1])
+            factor = min(int(option(layer, "ParallelizationFactor", 1)), pixels)
+            cycles = -(-pixels // factor) * int(option(layer, "ReuseFactor", 1))
+            if cycles > 1:
+                slow[layer.name] = (cycles, pixels)
+        if slow:
+            issues.append(
+                "this continual model takes one packet of frames every "
+                f"{max(cycles for cycles, _ in slow.values())} cycles or so, because of "
+                + ", ".join(f"{name} ({cycles} cycles)" for name, (cycles, _) in slow.items())
+                + ". For one packet per cycle, give them ReuseFactor=1 and a ParallelizationFactor "
+                "equal to their number of output pixels ("
+                + ", ".join(f"{name}: {pixels}" for name, (_, pixels) in slow.items())
+                + ")."
+            )
+    if not parallel and continual:
+        issues.append(
+            "a continual model (to_continual) can only be exported with io_type='io_parallel'."
+        )
 
     for layer in model.layers:
         # what follows is about the io_stream kernels

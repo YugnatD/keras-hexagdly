@@ -112,6 +112,12 @@ struct hex_conv_linebuffer_config {
     static const unsigned window_length = 1;
     static const int      window_min    = 0;
     static const unsigned reuse_factor = 1;
+    // hex_conv_history only (nnet_hex_conv_history.h): the frames kept, those of a packet, and the depth
+    // window of the Conv3d. n_chan is then depth_size times the channels of a frame.
+    static const unsigned n_history    = 0;
+    static const unsigned n_depth_in   = 1;
+    static const unsigned depth_size   = 1;
+    static const unsigned depth_stride = 1;
     static const unsigned multiplier_limit =
         DIV_ROUNDUP(n_pixels * num_weight_rows * n_chan * n_filt, reuse_factor);
 
@@ -221,6 +227,41 @@ Product:
     for (unsigned o = 0; o < Cout; o++) {
         #pragma HLS UNROLL
         res_out[o] = (rval)acc[o];
+    }
+}
+
+// A whole frame computed at once, in one cycle: the output pixels go by blocks, and a block is a function
+// that Vitis HLS compiles once and repeats. For a 24x24 frame, the products written out for every pixel are
+// a million instructions, 9 minutes in the first phase of the synthesis; a function per pixel is 576 calls,
+// on which a later phase spent more than 10. On a small frame they are better written out, since HLS
+// then removes the products of the border, which has fewer neighbors (596 DSP instead of 740 for a small
+// network on a 6x4 grid, although with 9% more LUT).
+constexpr unsigned hex_lb_divisor(unsigned n, unsigned most) { // the largest divisor of n up to `most`
+    return most <= 1 ? 1 : n % most == 0 ? most : hex_lb_divisor(n, most - 1);
+}
+template <typename CONFIG_T> struct hex_lb_blocks {
+    static const unsigned per_pixel =
+        CONFIG_T::n_chan * (CONFIG_T::k + CONFIG_T::num_weight_rows * CONFIG_T::n_filt);
+    static const bool value = CONFIG_T::n_partitions == 1 && CONFIG_T::reuse_factor == 1 &&
+                              CONFIG_T::n_pixels * per_pixel > 4096;
+    static const unsigned size =  // pixels in a block
+        hex_lb_divisor(CONFIG_T::n_pixels, per_pixel >= 64 ? 2048 / per_pixel : 32);
+};
+
+template <typename CONFIG_T, unsigned SIZE, class dval, class w_T, class b_T, class rval>
+void hex_lb_block_mac(
+    const dval taps[SIZE][CONFIG_T::k * CONFIG_T::n_chan],
+    const w_T  weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
+    const b_T  bias[CONFIG_T::n_filt],
+    rval       res_out[SIZE][CONFIG_T::n_filt]
+) {
+    #pragma HLS INLINE off
+    #pragma HLS PIPELINE II=1
+    #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
+    #pragma HLS ARRAY_PARTITION variable=res_out complete dim=0
+    for (unsigned i = 0; i < SIZE; i++) {
+        #pragma HLS UNROLL
+        hex_lb_pixel_mac<CONFIG_T, dval, w_T, b_T, rval>(taps[i], weights, bias, res_out[i]);
     }
 }
 
@@ -572,7 +613,7 @@ void hex_conv_linebuffer_impl(
     w_T    weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
     b_T    bias   [CONFIG_T::n_filt],
     res_T  output [CONFIG_T::n_pixels * CONFIG_T::n_partitions * CONFIG_T::n_filt],
-    std::false_type  // folded
+    std::integral_constant<int, 0>
 ) {
     #pragma HLS INLINE
     constexpr unsigned Cin  = CONFIG_T::n_chan;
@@ -708,7 +749,7 @@ void hex_conv_linebuffer_impl(
     w_T    weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
     b_T    bias   [CONFIG_T::n_filt],
     res_T  output [CONFIG_T::n_pixels * CONFIG_T::n_partitions * CONFIG_T::n_filt],
-    std::true_type  // folded
+    std::integral_constant<int, 1>  // folded
 ) {
     #pragma HLS INLINE
     typedef typename CONFIG_T::accum_t acc_T;
@@ -799,6 +840,45 @@ ReuseLoop:
     }
 }
 
+// The whole frame in one cycle, by blocks of pixels (hex_lb_blocks).
+template <class data_T, class w_T, class b_T, class res_T, typename CONFIG_T>
+void hex_conv_linebuffer_impl(
+    data_T input  [CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
+    w_T    weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
+    b_T    bias   [CONFIG_T::n_filt],
+    res_T  output [CONFIG_T::n_pixels * CONFIG_T::n_partitions * CONFIG_T::n_filt],
+    std::integral_constant<int, 2>
+) {
+    #pragma HLS INLINE
+    #pragma HLS ARRAY_PARTITION variable=weights complete
+    constexpr unsigned SIZE = hex_lb_blocks<CONFIG_T>::size;
+    constexpr unsigned KC   = CONFIG_T::k * CONFIG_T::n_chan;
+    constexpr unsigned Cout = CONFIG_T::n_filt;
+    data_T taps[CONFIG_T::n_pixels][KC];
+    #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
+FrameLoop:
+    for (unsigned it = 0; it < 1; it++) {  // for the pragma: in the `dataflow` style, no other holds here
+        #pragma HLS PIPELINE II=1
+        hex_lb_gather_partition<CONFIG_T, data_T>(input, 0, taps);
+        for (unsigned b = 0; b < CONFIG_T::n_pixels / SIZE; b++) {
+            #pragma HLS UNROLL
+            data_T block[SIZE][KC];
+            #pragma HLS ARRAY_PARTITION variable=block complete dim=0
+            res_T result[SIZE][Cout];
+            #pragma HLS ARRAY_PARTITION variable=result complete dim=0
+            for (unsigned i = 0; i < SIZE * KC; i++) {
+                #pragma HLS UNROLL
+                block[i / KC][i % KC] = taps[b * SIZE + i / KC][i % KC];
+            }
+            hex_lb_block_mac<CONFIG_T, SIZE, data_T, w_T, b_T, res_T>(block, weights, bias, result);
+            for (unsigned i = 0; i < SIZE * Cout; i++) {
+                #pragma HLS UNROLL
+                output[b * SIZE * Cout + i] = result[i / Cout][i % Cout];
+            }
+        }
+    }
+}
+
 template <class data_T, class w_T, class b_T, class res_T, typename CONFIG_T>
 void hex_conv_linebuffer(
     data_T input  [CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
@@ -812,7 +892,8 @@ void hex_conv_linebuffer(
     #pragma HLS FUNCTION_INSTANTIATE variable=weights,bias
     #pragma HLS ARRAY_PARTITION variable=bias complete
     hex_conv_linebuffer_impl<data_T, w_T, b_T, res_T, CONFIG_T>(
-        input, weights, bias, output, std::integral_constant<bool, CONFIG_T::folded>());
+        input, weights, bias, output,
+        std::integral_constant<int, CONFIG_T::folded ? 1 : hex_lb_blocks<CONFIG_T>::value ? 2 : 0>());
 }
 
 } // namespace nnet

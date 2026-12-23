@@ -159,6 +159,38 @@ def test_the_kernel_reads_inside_its_tables(tmp_path, strides, reuse, pixels):
     assert run.returncode == 0, run.stderr[-3000:]
 
 
+def blocks(project, config):
+    """What hex_lb_blocks says of a layer: whether its pixels go by blocks, and how many in each."""
+    source = project / "blocks.cpp"
+    source.write_text(
+        '#include <iostream>\n#include "firmware/defines.h"\n#include "firmware/parameters.h"\n'
+        f"int main() {{ typedef nnet::hex_lb_blocks<{config}> b; "
+        "const unsigned size = b::size; std::cout << b::value << ' ' << size; }"
+    )
+    subprocess.run(
+        ["g++", "-std=c++11", f"-I{project}/firmware/ap_types", str(source), "-o", f"{source}.out"],
+        check=True,
+        cwd=project,
+    )
+    done = subprocess.run([f"{source}.out"], check=True, capture_output=True, text=True)
+    return tuple(int(x) for x in done.stdout.split())
+
+
+@needs_gxx
+@pytest.mark.parametrize("share, filters, size", [(False, 4, 14), ("ring", 24, 7)])
+def test_a_large_frame_at_once_goes_by_blocks_of_pixels(tmp_path, share, filters, size):
+    inputs = keras.Input((6, 7, 4))
+    layer = hgly.Conv2d(filters, 1, share_neighbors=share, name="conv")
+    model = on_a_grid(keras.Model(inputs, layer(inputs)))
+    hls_model = convert(tmp_path, model, pixels=42)
+    hls_model.write()
+    assert blocks(tmp_path / "prj", "config2") == (1, size)
+    hls_model.compile()
+    x = np.random.default_rng(0).integers(-64, 64, (5, 6, 7, 4)).astype("float32") / 32
+    expected = model.predict(x, verbose=0)
+    np.testing.assert_allclose(hls_model.predict(x).reshape(expected.shape), expected, atol=1e-5)
+
+
 def test_the_parallelization_factor_of_the_model_section_is_read(tmp_path):
     """A ``LayerName`` entry without the key hid the one of ``Model``: one pixel at a time."""
     register_hex_gather_layers("Vitis")

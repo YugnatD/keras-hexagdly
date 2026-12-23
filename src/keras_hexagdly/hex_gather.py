@@ -32,6 +32,8 @@ them; they are kept so that a model saved with them still loads.
 import keras
 import numpy as np
 
+from .continual import _HoldsFrames
+
 
 def _opt_out_of_automatic_xla(layer):
     """Keep Keras from compiling a model that contains ``layer`` with XLA by itself.
@@ -517,6 +519,7 @@ class HexPoolLineBuffer3D(keras.layers.Layer):
         config["W"] = self.W
         config["depth_size"] = self.depth_size
         config["depth_stride"] = self.depth_stride
+        config["history"] = self.history
         return config
 
     @classmethod
@@ -531,7 +534,7 @@ def _depth_out(d_in, depth_size, depth_stride, pad_front, pad_back):
 
 
 @keras.saving.register_keras_serializable(package="hexagdly_tf")
-class HexDepthStack(keras.layers.Layer):
+class HexDepthStack(_HoldsFrames, keras.layers.Layer):
     """Depth stage of an exported Conv3d: the frames of each depth window, side by side.
 
     Input:  (B, D_in, H, W, C)
@@ -543,20 +546,31 @@ class HexDepthStack(keras.layers.Layer):
     kernel laid out as (K, depth_size*C, Cout), is the 3D convolution. In hardware this
     is a delay line of ``depth_size - 1`` frames (``nnet_hex_depth_stream.h``); it holds
     no weight and does no arithmetic.
+
+    With ``history``, the input is a packet of a stream (see ``continual.py``): the layer puts
+    that many frames of the packets before in front of it, and keeps the last ones for the next
+    call. It is then a ``FrameHistory`` and the stack in one.
     """
 
-    def __init__(self, depth_size, depth_stride=1, pad_front=0, pad_back=0, **kwargs):
+    def __init__(self, depth_size, depth_stride=1, pad_front=0, pad_back=0, history=0, **kwargs):
         super().__init__(**kwargs)
+        self.history = int(history)
         self.depth_size = int(depth_size)
         self.depth_stride = int(depth_stride)
         self.pad_front = int(pad_front)
         self.pad_back = int(pad_back)
 
     def _d_out(self, d_in):
+        d_in = d_in + self.history
         return _depth_out(d_in, self.depth_size, self.depth_stride, self.pad_front, self.pad_back)
+
+    def build(self, input_shape):
+        self._build_history(input_shape)
+        super().build(input_shape)
 
     def call(self, x):
         d_out = self._d_out(x.shape[1])
+        x = self._with_history(x)
         if self.pad_front or self.pad_back:
             x = keras.ops.pad(x, [[0, 0], [self.pad_front, self.pad_back], [0, 0], [0, 0], [0, 0]])
         span = (d_out - 1) * self.depth_stride + 1
@@ -573,11 +587,12 @@ class HexDepthStack(keras.layers.Layer):
         config["depth_stride"] = self.depth_stride
         config["pad_front"] = self.pad_front
         config["pad_back"] = self.pad_back
+        config["history"] = self.history
         return config
 
 
 @keras.saving.register_keras_serializable(package="hexagdly_tf")
-class HexDepthPool(keras.layers.Layer):
+class HexDepthPool(_HoldsFrames, keras.layers.Layer):
     """Depth stage of an exported MaxPool3d: the max over each depth window, per pixel.
 
     Input:  (B, D_in, H, W, C)
@@ -585,18 +600,25 @@ class HexDepthPool(keras.layers.Layer):
 
     The max over the depth window and the max over the hexagonal neighbourhood commute,
     so a HexPoolLineBuffer applied to this frame by frame is the 3D pooling.
+    ``history``: see HexDepthStack.
     """
 
-    def __init__(self, depth_size, depth_stride=1, **kwargs):
+    def __init__(self, depth_size, depth_stride=1, history=0, **kwargs):
         super().__init__(**kwargs)
+        self.history = int(history)
         self.depth_size = int(depth_size)
         self.depth_stride = int(depth_stride)
 
     def _d_out(self, d_in):
-        return _depth_out(d_in, self.depth_size, self.depth_stride, 0, 0)
+        return _depth_out(d_in + self.history, self.depth_size, self.depth_stride, 0, 0)
+
+    def build(self, input_shape):
+        self._build_history(input_shape)
+        super().build(input_shape)
 
     def call(self, x):
         span = (self._d_out(x.shape[1]) - 1) * self.depth_stride + 1
+        x = self._with_history(x)
         out = x[:, 0 : span : self.depth_stride]
         for d in range(1, self.depth_size):
             out = keras.ops.maximum(out, x[:, d : d + span : self.depth_stride])
@@ -610,4 +632,5 @@ class HexDepthPool(keras.layers.Layer):
         config = super().get_config()
         config["depth_size"] = self.depth_size
         config["depth_stride"] = self.depth_stride
+        config["history"] = self.history
         return config

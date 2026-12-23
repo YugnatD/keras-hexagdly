@@ -51,6 +51,7 @@ struct hex_depth_config {
     static const unsigned depth_size   = 2;
     static const unsigned depth_stride = 1;
     static const unsigned pad_front    = 0;  // zero frames before the first one (depth_padding='same')
+    static const unsigned n_history    = 0;  // frames kept from the calls before (io_parallel, nnet_hex_depth.h)
     static const unsigned n_pix        = 64; // pixels per frame (in_height * in_width)
     static const unsigned n_chan       = 1;
 };

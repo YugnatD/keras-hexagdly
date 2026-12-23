@@ -40,6 +40,9 @@ pushes them down (a weight that reaches 0 bit is removed)::
     model.fit(...)
     frozen, types = keras_hexagdly.freeze(model)   # plain layers + the ap_fixed types to use
 
+``kq_conf=PowerOfTwo()`` trains weights that are 0 or a power of two instead: a shift in the FPGA,
+no multiplier.
+
 For an export to hls4ml (``io_stream``) the activation quantizers must be per layer, not per element
 (hls4ml only handles per-element masks in ``io_parallel``): give them ``homogeneous_axis`` over
 every axis, e.g. ``QuantizerConfig("kif", "datalane", homogeneous_axis=(0, 1, 2, 3),
@@ -64,6 +67,7 @@ from .layers import (
     Conv3d_CustomKernel,
     MaxPool2d,
     MaxPool3d,
+    _copy_layer,
     _require_static_spatial,
     _stacklevel_outside_package,
 )
@@ -72,6 +76,7 @@ try:
     from hgq.config.layer import global_config
     from hgq.layers.core.base import QLayerBase
     from hgq.quantizer import Quantizer, QuantizerConfig
+    from hgq.quantizer.internal.base import TrainableQuantizerBase
 except ImportError as exc:  # pragma: no cover - exercised through the package __getattr__
     import importlib.util
 
@@ -83,6 +88,7 @@ except ImportError as exc:  # pragma: no cover - exercised through the package _
     ) from exc
 
 __all__ = [
+    "PowerOfTwo",
     "QAvgPool2d",
     "QConv2d",
     "QConv2d_CustomKernel",
@@ -183,6 +189,111 @@ def _activation_type(quantizer):
     return f"{kind}<{integer + fractional},{integer},AP_{rounding},AP_{overflow}>"
 
 
+class _PowerOfTwoQuantizer(TrainableQuantizerBase):
+    """What a ``PowerOfTwo`` config builds inside the ``Quantizer`` of HGQ2. It has no variable."""
+
+    def __init__(self, largest, smallest, **kwargs):
+        super().__init__(**kwargs)
+        powers = 2.0 ** np.arange(smallest, largest + 1)
+        below = np.concatenate([[0.0], powers[:-1]])
+        self._thresholds, self._steps = (powers + below) / 2, powers - below
+
+    def call(self, inputs, training=None):
+        ops = keras.ops
+        # Each threshold passed adds the step to the next power. The sums are the powers themselves,
+        # exactly, which log2 and exp2 do not give on every backend.
+        size = ops.expand_dims(ops.abs(inputs), -1)
+        dtype = keras.backend.standardize_dtype(size.dtype)
+        passed = ops.cast(size >= ops.convert_to_tensor(self._thresholds, dtype), dtype)
+        value = ops.sum(passed * ops.convert_to_tensor(self._steps, dtype), axis=-1)
+        value = ops.stop_gradient(ops.where(inputs < 0, -value, value))
+        return value + (inputs - ops.stop_gradient(inputs))  # adds 0, and the gradient of inputs
+
+    def bits_of(self, values):
+        """What each value costs in the EBOPs: 1 bit (a shift, then an addition as wide as the
+        input), and 0 when it is rounded to 0."""
+        return keras.ops.cast(keras.ops.abs(values) >= float(self._thresholds[0]), "float32")
+
+    @property
+    def bits(self):
+        return keras.ops.convert_to_tensor(1.0, "float32")
+
+    @property
+    def fbits(self):
+        return self.bits
+
+    @property
+    def max(self):
+        return keras.ops.convert_to_tensor(float(self._steps.sum()), "float32")
+
+    @property
+    def min(self):
+        return -self.max
+
+    @property
+    def epsilon(self):
+        return keras.ops.convert_to_tensor(float(self._steps[0]), "float32")
+
+    def __repr__(self):
+        return f"{type(self).__name__}(max={self._steps.sum()}, min={self._steps[0]})"
+
+
+@keras.saving.register_keras_serializable(package="hexagdly_tf")
+class PowerOfTwo(QuantizerConfig):
+    """The ``kq_conf`` of weights that are 0 or a power of two: ``0, +-2**smallest, ...,
+    +-2**largest``.
+
+    A product by such a weight is a shift: Vitis HLS builds it without a DSP nor a multiplier in
+    LUTs (with ``Strategy="Latency"``). ``largest`` and ``smallest`` are the exponents, not the
+    values::
+
+        QConv3d(4, (5, 1), kq_conf=PowerOfTwo(largest=-1, smallest=-7))   # 0, +-1/128 ... +-1/2
+
+    The layer keeps a float weight and computes with the nearest value of the list (0 below half of
+    the smallest one, ``2**largest`` above the largest one); the gradient goes to the float weight
+    as if it had not been rounded. There is no bit width to learn. In the EBOPs a weight counts for
+    one bit, and for none when it is 0.
+
+    The steps between two powers are wide: train the plain float layer first, copy its weights, and
+    compare the epochs that follow with the result of the rounding alone (see the guide). It is for
+    weights (``kq_conf``, ``bq_conf``), not for the input or the output of a layer.
+    """
+
+    def __init__(self, largest=0, smallest=-7):
+        for name, value in (("largest", largest), ("smallest", smallest)):
+            if isinstance(value, bool) or int(value) != value:
+                raise ValueError(
+                    f"{name} is the exponent of a power of two, hence an integer (-1 for 0.5), got "
+                    f"{value!r}."
+                )
+        if smallest > largest:
+            raise ValueError(
+                f"smallest ({smallest}) must not be above largest ({largest}): the weights go from "
+                "2**smallest to 2**largest."
+            )
+        # not the __init__ of QuantizerConfig, which only takes the quantizer types of HGQ2
+        self.q_type, self.place = "power_of_two", "weight"
+        self.scaler = self.affine = self.qnoise_factor = None
+        self.config = {"largest": int(largest), "smallest": int(smallest)}
+
+    def get_config(self):
+        return dict(self.config)
+
+    @classmethod
+    def from_config(cls, config):
+        return cls(**config)
+
+    def get_quantizer(self):
+        return _PowerOfTwoQuantizer(**self.config)
+
+
+def _bits_of(quantizer, variable):
+    """The bit width that ``quantizer`` gives to each value of ``variable``."""
+    if isinstance(quantizer.quantizer, _PowerOfTwoQuantizer):
+        return quantizer.quantizer.bits_of(variable)
+    return quantizer.bits_(keras.ops.shape(variable))
+
+
 class _Quantized:
     """What the quantized layers share. Goes before the hexagonal layer in the bases.
 
@@ -218,6 +329,11 @@ class _Quantized:
             if conf is not None and not isinstance(conf, QuantizerConfig):
                 raise TypeError(
                     f"{label} must be an HGQ2 QuantizerConfig (or None), got {type(conf).__name__}."
+                )
+            if isinstance(conf, PowerOfTwo) and label in ("iq_conf", "oq_conf"):
+                raise ValueError(
+                    f"PowerOfTwo is for weights (kq_conf, bq_conf), not for {label}: the values of "
+                    "a layer need a fixed-point type, QuantizerConfig('kif', 'datalane', ...)."
                 )
         if keras.backend.backend() == "tensorflow" and self.compute_dtype != "float32":
             raise ValueError(
@@ -289,7 +405,7 @@ class _Quantized:
         """The quantized variable, in the compute dtype of the layer (mixed precision). During the
         EBOPs pass, the bit widths of the quantizer for that variable."""
         if self._ebops_pass:  # float32: a half precision sum of bits overflows at 65504
-            return keras.ops.cast(quantizer.bits_(keras.ops.shape(variable)), "float32")
+            return keras.ops.cast(_bits_of(quantizer, variable), "float32")
         value = keras.ops.cast(quantizer(variable), self.compute_dtype)
         if keras.backend.backend() == "torch":
             # A quantizer that changes nothing ("dummy") returns the parameter itself. Torch would
@@ -401,7 +517,7 @@ class _Quantized:
             out = self._run_ebops_pass(bits, "bits")
             ebops, positions = keras.ops.sum(out), int(np.prod(out.shape[1:-1]))
         if self._bq is not None:
-            bias_bits = self._bq.bits_(keras.ops.shape(self.bias_tensor))
+            bias_bits = _bits_of(self._bq, self.bias_tensor)
             ebops = ebops + keras.ops.mean(keras.ops.cast(bias_bits, ebops.dtype)) * float(
                 positions * np.prod(self.bias_tensor.shape)
             )
@@ -449,7 +565,7 @@ class _Quantized:
         )
         sum_bits = ops.sum(ops.log2(1.0 + levels), axis=1)  # (channels, groups)
         adders = ops.sum(total * (1.0 - 1.0 / ops.maximum(count, 1.0)), axis=1)
-        weight_bits = ops.cast(self._kqs[0].bits_(ops.shape(source)), x.dtype)
+        weight_bits = ops.cast(_bits_of(self._kqs[0], source), x.dtype)
         weight_bits = ops.sum(ops.reshape(weight_bits, (groups, channels, -1)), axis=-1)
         weight_bits = ops.transpose(weight_bits)
         added = ops.cast(weight_bits > 0, x.dtype)  # a sum that no weight reads is not built
@@ -707,19 +823,6 @@ class QAvgPool2d(_QuantizedPool, AvgPool2d):
     plain layer, it has no hls4ml export."""
 
     _plain_class = AvgPool2d
-
-
-def _copy_layer(layer):
-    """A new layer of the same class and config (through Keras serialization, which also handles
-    HGQ2's own layers, whose ``get_config`` holds objects)."""
-    try:
-        return keras.saving.deserialize_keras_object(keras.saving.serialize_keras_object(layer))
-    except (ValueError, TypeError):
-        if layer.weights:
-            raise
-        # a layer without weights that cannot be rebuilt from its config (a Lambda: the
-        # deserialization refuses Python functions): nothing to copy, the layer is reused
-        return layer
 
 
 def _frozen_quantizer(quantizer, name):

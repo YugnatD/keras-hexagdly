@@ -3,12 +3,10 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
-
 ## [0.7.3] - 2026-12-23
 
-Faster on PyTorch, right EBOPs and accumulators for the FPGA export, and `io_parallel`. **Three results
-change without a change of code** (see Fixed):
+Models that read a stream frame by frame, weights that are powers of two, `io_parallel`, a faster PyTorch, and right
+EBOPs and accumulators for the FPGA export. **Three results change without a change of code** (see Fixed):
 
 - the EBOPs of the quantized layers with `share_neighbors` are lower, so a `beta` or a target tuned on them has to be
   set again;
@@ -18,6 +16,17 @@ change without a change of code** (see Fixed):
 
 ### Added
 
+- **Continual mode: `to_continual(model)`** turns a 3D model trained on clips into one that reads a stream packet by
+  packet (one frame by default), keeping the older frames that each layer still needs instead of computing them again
+  (the idea of arXiv 2106.00050). The batch axis of the new model is time. `FrameHistory` is the layer that keeps the
+  frames, `reset_history` starts a new stream, and `warmup_packets` is the number of outputs to ignore at its start.
+- **Its hls4ml export, in `io_parallel`**: a firmware that keeps the frames in registers and can take a frame per clock
+  cycle. A `Conv3d` with `share_neighbors` sums its rings once, when a frame arrives, and keeps the sums. Co-simulated in
+  RTL over consecutive events (`tests/smoke_cosim_dataflow.py --continual`); see `guides/hls4ml.md`.
+- **`PowerOfTwo`, a `kq_conf` whose weights are 0 or a power of two** (`PowerOfTwo(largest=-1, smallest=-7)` for 0,
+  ±1/128 ... ±1/2): products that are shifts, without a DSP. In the EBOPs such a weight counts for one bit, and for none
+  when it is 0. Four filters over 144 pixels took 40,000 LUT, instead of 70,000 and 288 DSP with 5-bit weights
+  (`guides/quantization.md`).
 - **`parallelization_factor` on the quantized convolutions**: how many output positions the EBOPs count, as
   in HGQ2's convolutions. The default, -1, is every position, as before; 1 is the hardware of the `io_stream`
   export, one multiplier bank for all of them, and makes layers of different grids comparable. In logic
@@ -139,6 +148,12 @@ change without a change of code** (see Fixed):
 
 ### Changed
 
+- **`io_parallel` with every output pixel at once and `ReuseFactor=1`**: above some 4000 operations per frame, the pixels
+  go by blocks, each a function that Vitis HLS compiles once and repeats. Written out for every pixel, one 5-frame filter
+  on a 24x24 grid was a million instructions, whose synthesis did not get to its schedule in a quarter of an hour. The
+  values are the same.
+- In a model without quantizers, a convolution whose weights are all 0 or 1 gets one-bit weights when their type is left
+  to `auto`, and a narrower result.
 - **The hex convolutions are faster on the torch backend**: 1.6 to 4.5 times on 18 cases (forward and
   backward of one layer, 2D and 3D, 0 to 5 rings, i7 CPU and RTX 3090 Ti); on a small CNN on that GPU,
   `predict` 4.6 -> 1.8 ms per batch and `fit` 8.1 -> 4.9 ms. Keras runs torch eagerly, so the sub-kernel

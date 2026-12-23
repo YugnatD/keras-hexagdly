@@ -2,6 +2,7 @@
 
     python tests/smoke_cosim_dataflow.py OUT_DIR [--dataflow 0|1] [--share ring] [--reuse 1,2]
     python tests/smoke_cosim_dataflow.py OUT_DIR --parallel 2 [--share ring] [--reuse 4,8]
+    python tests/smoke_cosim_dataflow.py OUT_DIR --continual [--parallel 6] [--reuse 2,2]
 
 A small CNN with the structure of the real one (1x1 conv, ReLU, hex conv, ReLU, hex conv with
 stride 2, ReLU, global mean, Dense) goes through hls4ml (io_stream, Vitis) and `build(csim, synth,
@@ -10,6 +11,10 @@ compares the two result logs ("C/RTL VALIDATION ... Test PASSED"). The flag only
 layers' kernel, so running it with --dataflow 0 gives the reference behaviour of the same network.
 --parallel N co-simulates the io_parallel kernels instead, on a smaller grid, with
 ParallelizationFactor=N on the hex layers. --reuse 1,1 runs another kernel: check both.
+--continual co-simulates a model made by to_continual (io_parallel), whose layers keep frames from
+one event to the next: a convolution with shared weights, a pooling, a convolution without, and a
+Dense layer on the whole clip. By default every pixel is computed at once (a frame per cycle,
+`pipeline` style); --parallel N gives the `dataflow` style.
 Keep the types wide (--precision): once a type overflows, C simulation and RTL do not wrap alike and
 the validation fails whatever the kernel does (this showed as a false "ring sharing fails in RTL").
 Needs Vitis HLS (vitis-run on PATH) and its licence; one Vitis job at a time.
@@ -57,6 +62,19 @@ def build_model(share_a, share_b, single=False, parallel=False):
     return model
 
 
+def build_continual_model():
+    clip = keras.Input((7, 6, 4, 2), name="x")
+    x = hgly.Conv3d(3, (3, 1), share_neighbors="ring", activation="relu", name="hex_a")(clip)
+    x = hgly.MaxPool3d((2, 1), strides=(1, 2), name="pool")(x)
+    x = hgly.Conv3d(2, (2, 1), name="hex_b")(x)
+    x = keras.layers.Flatten(name="flat")(x)
+    model = keras.Model(clip, keras.layers.Dense(2, name="out")(x))
+    rng = np.random.default_rng(3)
+    for weight in model.trainable_variables:
+        weight.assign((rng.integers(-8, 9, weight.shape) / 8).astype("float32"))
+    return hgly.to_continual(model)
+
+
 def check_results(output_dir):
     """The RTL gave the values of Keras, event by event: "Test PASSED" only says RTL == C."""
     simulated = np.loadtxt(os.path.join(output_dir, "tb_data", "rtl_cosim_results.log"), ndmin=2)
@@ -87,6 +105,7 @@ def main():
     parser.add_argument(
         "--parallel", type=int, default=0, metavar="N", help="io_parallel, N pixels per iteration"
     )
+    parser.add_argument("--continual", action="store_true", help="a to_continual model")
     parser.add_argument(
         "--mean-accum", help="accumulator type of the global mean, e.g. ap_fixed<32,22>"
     )
@@ -99,14 +118,17 @@ def main():
 
     register_hex_gather_layers("Vitis")
     share = {"none": False, "ring": "ring"}
-    patched = patch_model_for_hls(
-        build_model(
+    if args.continual:
+        model = build_continual_model()
+        args.parallel = args.parallel or 10**6  # every pixel at once
+    else:
+        model = build_model(
             share[args.share_a or args.share],
             share[args.share_b or args.share],
             args.single,
             bool(args.parallel),
         )
-    )
+    patched = patch_model_for_hls(model)
     config = hls4ml.utils.config_from_keras_model(
         patched, granularity="name", backend="Vitis", default_precision=args.precision
     )
@@ -119,6 +141,8 @@ def main():
             config["LayerName"][name]["ParallelizationFactor"] = args.parallel
         elif args.dataflow:
             config["LayerName"][name]["Dataflow"] = True
+    if args.continual:
+        config["LayerName"]["hex_a_ringsum"].update(ParallelizationFactor=args.parallel)
 
     if args.mean_accum:
         config["LayerName"]["mean"] = {"Precision": {"accum": args.mean_accum}}

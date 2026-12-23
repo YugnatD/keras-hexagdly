@@ -7,6 +7,7 @@ C simulation, Vitis HLS against a uniform-precision design):
 [keras_hexagdly_qat_hgq2_to_hls4ml.ipynb](../notebooks/keras_hexagdly_qat_hgq2_to_hls4ml.ipynb).
 
 - [The layers](#the-layers)
+- [Weights that are powers of two](#weights-that-are-powers-of-two)
 - [Cost of a model: EBOPs](#cost-of-a-model-ebops)
 - [Export to hls4ml, the types derived by hls4ml](#export-to-hls4ml-the-types-derived-by-hls4ml) (the usual way)
 - [Export to hls4ml, the types set by hand](#export-to-hls4ml-the-types-set-by-hand)
@@ -60,6 +61,42 @@ hls4ml's bit-exact flow turns into the types of the export; see the export below
 them by hand), and, for each quantized layer, the `ap_fixed` types to give hls4ml: `weight`, `bias`, `input`, `result` (for what was quantized) and
 `accum`. `patch_model_for_hls` refuses a model that still has quantized layers, and `freeze` one with a
 quantized layer inside a wrapper (`TimeDistributed`...), which it cannot replace.
+
+## Weights that are powers of two
+
+With `kq_conf=hgly.PowerOfTwo(largest, smallest)`, each weight is 0 or ±2^k, `k` from `smallest` to `largest`. A product
+is then a shift, and a convolution only additions: Vitis HLS uses no DSP for it (with `Strategy="Latency"`). Four filters
+over 144 pixels took 40,000 LUT, instead of 70,000 and 288 DSP with 5-bit weights
+([measurements](hls4ml.md#continual-mode-one-frame-at-a-time)).
+
+```python
+conf = hgly.PowerOfTwo(largest=-1, smallest=-7)  # exponents: 0, ±1/128, ±1/64 ... ±1/2
+layer = hgly.QConv3d(4, (5, 1), share_neighbors="ring", kq_conf=conf, iq_conf=inputs, name="hex")
+```
+
+The layer keeps a float weight, computes with the nearest value of the list, and the gradient moves the float weight.
+There is no bit width to learn: the range is yours to choose, and the largest value must cover the largest weight.
+`freeze`, the export and `save` work as with the other quantizers. In the EBOPs a weight counts for one bit, and for none
+when it is 0.
+
+The values are far apart (a weight between 1/4 and 1/2 is off by up to a third), so **start from a trained float model,
+and keep an epoch only if it does better than the rounding alone**:
+
+```python
+# plain: the trained model, with Conv3d; model: the same one with QConv3d(..., kq_conf=conf)
+for source, target in zip(plain.get_layer("hex").weights, model.get_layer("hex").weights):
+    target.assign(source)                         # the variables of the quantizers come after these
+model.compile(keras.optimizers.Adam(1e-3), "mse")
+rounded = model.evaluate(x_val, y_val)            # what the rounding alone gives
+model.save_weights("best.weights.h5")
+model.fit(x, y, validation_data=(x_val, y_val), epochs=50, callbacks=[keras.callbacks.ModelCheckpoint(
+    "best.weights.h5", save_best_only=True, save_weights_only=True, initial_value_threshold=rounded)])
+model.load_weights("best.weights.h5")
+```
+
+Four filters with random weights, imitated over six draws with ±1/64 to ±1, had a mean error of 4.4 % of the variance of
+the output after the rounding alone, 4.9 % after the last epoch of a training that followed, and 5.3 % when they were
+trained from scratch with these weights. A real task can gain more from the training: measure it.
 
 ## Cost of a model: EBOPs
 

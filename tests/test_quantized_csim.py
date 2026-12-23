@@ -134,6 +134,19 @@ def test_the_c_simulation_equals_the_keras_model_with_every_quantizer(tmp_path):
     np.testing.assert_array_equal(simulated, reference)
 
 
+def test_power_of_two_weights_are_exported_exactly(tmp_path):
+    simulated, reference, _, types = simulate(
+        tmp_path,
+        iq=act_conf(2, 3),
+        oq=act_conf(4, 6, k=0),
+        accum="layer",
+        kq=hgly.PowerOfTwo(largest=0, smallest=-5),
+    )
+    assert _parse_type(types["weight"])[0] <= 7  # 1 down to 1/32, and the sign
+    assert np.abs(reference).max() > 0
+    np.testing.assert_array_equal(simulated, reference)
+
+
 def test_without_accum_precision_narrow_inputs_lose_the_low_bits_of_each_product(tmp_path):
     """The default accumulator keeps the fractional bits of the finer operand only: documented, and
     the reason ``AccumPrecision`` exists."""

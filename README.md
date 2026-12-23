@@ -16,6 +16,8 @@ What it adds to HexagDLy:
 - **[FPGA export](#fpga-export)** through hls4ml, 2D and 3D.
 - **`AvgPool2d`**, over the same window as `MaxPool2d`.
 - **`depth_padding="same"`** on `Conv3d`: the depth (time) axis keeps its length.
+- **[Continual mode](#reading-a-stream-frame-by-frame)** (`to_continual`): a 3D model trained on clips reads a stream
+  frame by frame, without computing the older frames again, in Keras and on the FPGA.
 - **[Kernel sizes as square widths](#kernel-size-in-rings-or-in-pixels)** (`kernel_size_unit="pixels"`), and a true 1x1.
 - **Keras arguments**: the layers take the keyword arguments of `Conv2D`, `MaxPool2D` and `AveragePooling2D`.
 
@@ -117,6 +119,21 @@ hgly.Conv3d(filters=8, kernel_size=(3, 1), depth_padding="same")  # output depth
 
 The default, `"valid"`, is the behaviour of HexagDLy: the output is shorter by `depth - 1`.
 
+### Reading a stream frame by frame
+
+A model trained on clips of 5 frames computes everything again when the clip moves on by one frame. `to_continual`
+makes a model with the same weights that is given the new frame only, and keeps from the older ones what it still needs:
+
+```python
+clip_model = keras.Sequential([keras.Input((5, 24, 24, 1)), hgly.Conv3d(4, (5, 1), share_neighbors="ring")])
+stream_model = hgly.to_continual(clip_model)
+y = stream_model.predict(frames[:, None])  # frames: (T, 24, 24, 1); y[t] is for the clip that ends with frame t
+```
+
+**The batch axis is time**: the batches are consecutive packets of one stream, and a call goes on where the one before
+stopped. `reset_history(stream_model)` starts another stream; the first `stream_model.warmup_packets` outputs of a
+stream depend on frames from before its start, and are to be ignored. Train the clip model, not this one.
+
 ### Weights from PyTorch
 
 Weights trained with [pytorch-hexagdly](https://github.com/YugnatD/pytorch-hexagdly) can be loaded with
@@ -127,7 +144,8 @@ dict is saved as `.npz`. See the [example notebook](https://github.com/YugnatD/k
 
 Each layer has a quantized version (`QConv2d`, `QConv3d`, `QMaxPool2d`, `QMaxPool3d`, `QAvgPool2d`, and the custom
 kernel ones) that takes [HGQ2](https://github.com/calad0i/HGQ2) quantizers, and trains with the rounding it will have
-in fixed point. The bit widths can be learned.
+in fixed point. The bit widths can be learned, or the weights kept to powers of two (`kq_conf=hgly.PowerOfTwo()`), which
+need no multiplier in an FPGA.
 
 ```python
 from hgq.quantizer import QuantizerConfig
@@ -170,6 +188,7 @@ hls_model.compile()
 |---|---|---|
 | `Conv2d`, `MaxPool2d` | **supported** | supported, small grids |
 | `Conv3d`, `MaxPool3d` | **supported (experimental)** | experimental, small grids |
+| a model that reads a stream (`to_continual`) | not supported | experimental, small grids, up to a frame per cycle |
 | `AvgPool2d` | not supported | not supported |
 
 `io_stream` keeps only a few rows of the image in memory and is the one to use; `io_parallel` is for small grids. The
