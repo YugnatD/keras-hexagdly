@@ -798,10 +798,9 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
 # See the sweep table in nnet_hex_conv_linebuffer_stream.h.
 _MAX_MAC_BLOCK = 512
 
-# Values in a tensor above which check_hls_config advises against io_parallel. A layer from 4 to 8
-# channels on a 19x14 grid (2128 values) took about 15 minutes of C synthesis and 131,000 LUT after
-# logic synthesis, nearly all of them to select the neighbors; one of 16 channels (4256 values) had
-# not finished by then, nor had hls4ml's Conv2D.
+# Values in a tensor above which check_hls_config advises against io_parallel. A layer from 8 to 8
+# channels on a 19x14 grid (2128 values), reuse_factor 7, takes about 12 minutes of C synthesis and,
+# after logic synthesis, 77,000 LUT and 104,000 FF, mostly the registers that hold the tensors.
 _MAX_PARALLEL_VALUES = 2048
 
 _HEX_HLS_LAYERS = ("HexConvLineBuffer", "HexPoolLineBuffer", "HexDepthStack", "HexDepthPool")

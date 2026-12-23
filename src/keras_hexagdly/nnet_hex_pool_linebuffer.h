@@ -3,7 +3,7 @@
 
 #include "nnet_common.h"
 #include "nnet_helpers.h"
-#include "nnet_hex_conv_linebuffer.h" // hex_lb_emit_index, hex_lb_bits, hex_lb_gather_partition
+#include "nnet_hex_conv_linebuffer.h" // hex_lb_emit_index, hex_lb_bits, hex_lb_gather
 
 // Fused hexagonal neighbor max-pool for the "linebuffer" export strategy —
 // io_parallel variant + the shared per-pixel max body reused by the io_stream
@@ -43,6 +43,10 @@ struct hex_pool_linebuffer_config {
     // io_parallel only: output pixels per iteration, as for the convolution.
     static const unsigned n_pixels     = 1;
     static const unsigned n_partitions = 64;
+    // io_parallel only: see hex_conv_linebuffer_config.
+    static const bool     shift_window  = false;
+    static const unsigned window_length = 1;
+    static const int      window_min    = 0;
 
     static const int indices[n_frames * out_height * out_width * k];
     static const int off_even[k][2];
@@ -85,12 +89,15 @@ void hex_pool_linebuffer(
                       CONFIG_T::n_pixels * CONFIG_T::n_partitions,
                   "hex_pool_linebuffer: n_pixels must divide the number of output pixels");
 
+    data_T window[CONFIG_T::window_length * CONFIG_T::n_chan];  // hex_lb_gather
+    #pragma HLS ARRAY_PARTITION variable=window complete
 PartitionLoop:
     for (unsigned i_part = 0; i_part < CONFIG_T::n_partitions; i_part++) {
         #pragma HLS PIPELINE II=1
         data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * C];
         #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
-        hex_lb_gather_partition<CONFIG_T, data_T>(input, i_part, taps);
+        hex_lb_gather<CONFIG_T, data_T>(
+            input, i_part, window, taps, std::integral_constant<bool, CONFIG_T::shift_window>());
         for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
             #pragma HLS UNROLL
             res_T res_out[C];

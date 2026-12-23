@@ -16,7 +16,11 @@ keras = pytest.importorskip("keras")
 
 import keras_hexagdly as hgly  # noqa: E402
 from keras_hexagdly.hls4ml_ext import check_hls_config, patch_model_for_hls  # noqa: E402
-from keras_hexagdly.hls4ml_handler import register_hex_gather_layers  # noqa: E402
+from keras_hexagdly.hls4ml_handler import (  # noqa: E402
+    _shifting_window,
+    register_hex_gather_layers,
+)
+from keras_hexagdly.indexed import build_neighbor_table  # noqa: E402
 
 needs_gxx = pytest.mark.skipif(shutil.which("g++") is None, reason="C simulation needs g++")
 
@@ -97,6 +101,40 @@ def test_a_model_of_hex_layers_computes_its_pixels_one_group_at_a_time(
     assert f"n_pixels     = {pixels};" in parameters
     assert f"n_partitions = {64 // pixels};" in parameters
     assert f"folded       = {folded};" in parameters
+
+
+@pytest.mark.parametrize("frames", [1, 3])
+@pytest.mark.parametrize("size", [1, 2, 3])
+@pytest.mark.parametrize("rows, cols", [(6, 7), (8, 8), (5, 4), (4, 1)])
+def test_the_shifting_window_reads_the_neighbor_table(rows, cols, size, frames):
+    """What hex_lb_gather does, on the pixel numbers: load the window, shift it by n_pixels at each
+    partition with n_pixels new pixels at its end, read each tap at one of two positions."""
+    layer = hgly.Conv2d(1, size)
+    layer.build((None, rows, cols, 1))
+    frame, _, _ = build_neighbor_table(layer, rows, cols)
+    n_in = rows * cols
+    table = np.concatenate([np.where(frame < 0, -1, frame + f * n_in) for f in range(frames)])
+    for pixels in (d for d in range(1, len(table) + 1) if len(table) % d == 0):
+        first, length, positions, select = _shifting_window(table, pixels)
+        assert length <= 2 * size * cols + 2 * size + 1 + pixels
+        window = first + np.arange(length)
+        for partition, expected in enumerate(table.reshape(-1, pixels * table.shape[1])):
+            if partition:
+                window = np.concatenate((window[pixels:], window[-pixels:] + pixels))
+            both = window[positions]
+            got = np.select([select[partition] == 1, select[partition] == 2], both.T, -1)
+            np.testing.assert_array_equal(got, expected)
+
+
+def test_the_window_is_for_stride_1_only(tmp_path):
+    """With a larger stride the taps do not move by a constant step: one multiplexer per tap, over
+    fewer partitions."""
+    for strides, expected in ((1, True), (2, False)):
+        inputs = keras.Input((8, 8, 2))
+        x = hgly.Conv2d(4, 1, strides=strides, name="conv")(inputs)
+        convert(tmp_path / str(strides), keras.Model(inputs, x)).write()
+        parameters = (tmp_path / str(strides) / "prj" / "firmware" / "parameters.h").read_text()
+        assert ("shift_window  = true;" in parameters) is expected
 
 
 def test_every_pixel_at_once_keeps_the_pipeline_style(tmp_path):

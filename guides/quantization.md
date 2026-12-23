@@ -14,7 +14,8 @@ C simulation, Vitis HLS against a uniform-precision design):
 
 ## The layers
 
-`pip install keras-hexagdly[qat]` needs Python >= 3.10 and HGQ2 >= 0.1.6 (tested up to 0.2.0).
+`pip install keras-hexagdly[qat]` needs Python >= 3.10 and HGQ2 >= 0.1.6 (tested up to 0.2.0), and installs
+Keras < 3.16, with which HGQ2 0.2.0 cannot be imported.
 
 | quantized layer | hexagonal layer | quantizers |
 |---|---|---|

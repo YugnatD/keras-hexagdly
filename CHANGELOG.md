@@ -31,7 +31,11 @@ Fixed).
   cycles of each group, `Conv3d` and `MaxPool3d` have a depth stage there too, and per-pixel activation
   quantizers work. `check_hls_config` no longer refuses `io_type="io_parallel"`: it warns when a tensor has
   more than 2048 values (`allow_unvalidated` is ignored). `tests/smoke_cosim_dataflow.py --parallel N` runs
-  the co-simulation.
+  the co-simulation. With stride 1 the neighbors are read from a window of registers that shifts from one group of
+  pixels to the next, instead of one multiplexer over the grid for each neighbor, and the products, the accumulation
+  and the output are separate steps, so that Vivado does not copy the last adder in front of every output value.
+  An 8 -> 8 channel layer on a 19x14 grid with `ReuseFactor=7` takes 77,000 LUT after logic synthesis, instead of
+  248,000 without these two changes; `guides/hls4ml.md` has the figures of a small layer.
 - A quantized convolution without `iq_conf`, whose EBOPs are therefore not counted, says so in a warning when
   it is built; `enable_ebops=False` silences it.
 
@@ -59,8 +63,8 @@ Fixed).
   was read. It now sets the accumulator type (`AccumPrecision` wins if both are set).
 - **hls4ml export in `io_parallel`: a model whose convolutions are all hexagonal was computed entirely in
   parallel**, whatever its `ParallelizationFactor`, because hls4ml only looks at its own convolutions to choose
-  the pipeline style: 2875 DSP and 264,000 FF for a 2 -> 4 channel layer on an 8x8 grid, now 52 and 11,000. With
-  `ReuseFactor=7`, 8 DSP instead of 512. The max pooling takes 11,000 LUT instead of 34,000 (8x8, 4 channels).
+  the pipeline style: 2875 DSP and 264,000 FF for a 2 -> 4 channel layer on an 8x8 grid, now 50 and 14,000. With
+  `ReuseFactor=7`, 8 DSP instead of 512. The max pooling takes a third of the LUT it took.
 - **hls4ml export with the `VivadoAccelerator` backend failed at compile time** (missing kernel headers) unless
   `register_hex_gather_layers("VivadoAccelerator")` was called. Any registration now covers it, like Vivado and
   Vitis.
@@ -83,6 +87,9 @@ Fixed).
 - `patch_model_for_hls` names the raw operations (`a + b`, `keras.ops.*`) of a model it refuses and the
   layers to use instead; the error spoke of a shared layer or of another model.
 - `share_neighbors="diag"` and `"sym"` accept `kernel_size=0` (one weight), as `"ring"` did.
+- **`pip install keras-hexagdly[qat]` gave an HGQ2 that cannot be imported**, on Python 3.11 and later since
+  Keras 3.16 (December 2026): HGQ2 0.2.0 fails with it. The extra now requires `keras<3.16`. The plain layers have no
+  such limit.
 - **`benchmarks/bench.py` did not wait for the results of JAX and TensorFlow on a GPU**, nor of JAX on a CPU,
   and timed the launch of the computation: compiled JAX looked up to ten times faster than it is. All
   backends now wait for the result of each call. The tables and conclusions of the benchmarks README are

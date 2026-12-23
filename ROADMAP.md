@@ -159,11 +159,12 @@ is what the quantization notebook does in six cells.
   `ap_ufixed<2,32>` (the bit-exact flow's fallback for a zero parameter); the comparison `in > theta` is then true
   for negative inputs, hidden when a saturating quantizer follows, visible with an unsigned wrapping result.
   Worked around in `patch_model_for_hls` (`Activation("relu")`); worth reporting to hls4ml.
-* **`hls4ml`**: the export needs >= 1.3.0 (extra `hls`, checked at registration); no upper bound, 1.3.0 is the only
-  version tested, and the bit-exact flow is reached through a private function (`_produce_kif`). A CI job on the
+* **`hls4ml`**: the export needs >= 1.3.0 (extra `hls`, checked at registration); no upper bound, 1.3.0 and 1.3.1 are the
+  versions tested, and the bit-exact flow is reached through a private function (`_produce_kif`). A CI job on the
   newest hls4ml would catch a break early. Why 1.2 fails (all-zero C simulations) was not investigated.
-* **`hgq2`** has no upper bound in `pyproject.toml`. Versions 0.1.6, 0.1.9 and 0.2.0 were tested; 0.2.0
-  needs Keras >= 3.15, hence Python >= 3.11.
+* **`hgq2`**: versions 0.1.6, 0.1.9 and 0.2.0 were tested; 0.2.0 needs Keras >= 3.15, hence Python >= 3.11, and
+  cannot be imported with Keras 3.16, so the extra `qat` limits Keras. 0.3.0 (December 2026) needs Keras >= 3.16
+  and `quantizers` >= 2.1, which hls4ml 1.3 refuses: to try once hls4ml accepts it.
 * Python 3.11 and the real GitHub CI were not run before the 0.7.0 work.
 * A model frozen with a nested model cannot go through `patch_model_for_hls`, and the keys of `types` of a
   nested model carry a `<nested>/` prefix.

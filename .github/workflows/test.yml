@@ -38,13 +38,14 @@ jobs:
           case "${{ matrix.backend }}" in
             tensorflow) pip install tensorflow-cpu ;;
             torch)      pip install torch --index-url https://download.pytorch.org/whl/cpu ;;
-            jax)        pip install "jax[cpu]" ;;
+            # scipy: Keras imports jax.experimental.sparse, which needs it; jax 0.12 no longer installs it
+            jax)        pip install "jax[cpu]" scipy ;;
           esac
 
       - name: Install keras-hexagdly + dev/test deps
         run: |
-          pip install -e .
-          pip install pytest hexagdly hls4ml hgq2 "quantizers<2" numpy
+          # through the extras: the version limits of pyproject.toml are what users get
+          pip install -e ".[qat,hls]" pytest hexagdly
           # torch is also the cross-check oracle dependency, regardless of backend
           if [ "${{ matrix.backend }}" != "torch" ]; then
             pip install torch --index-url https://download.pytorch.org/whl/cpu

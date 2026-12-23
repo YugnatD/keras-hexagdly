@@ -18,7 +18,7 @@ the whole gathered tensor. A worked example, from training to RTL co-simulation:
 
 ## Quick start
 
-Needs **hls4ml >= 1.3.0** (`pip install keras-hexagdly[hls]`; 1.3.0 is the only version tested, and
+Needs **hls4ml >= 1.3.0** (`pip install keras-hexagdly[hls]`; 1.3.0 and 1.3.1 are the versions tested, and
 `register_hex_gather_layers` stops with a message on an older one: hls4ml 1.2 does not register the Keras
 handlers of the hex layers by itself and its C simulations of these kernels came out all zeros).
 
@@ -121,9 +121,9 @@ result did not meet timing after logic synthesis (see the changelog).
 
 ## `io_parallel`, for small grids
 
-**Use `io_stream` unless the grid is small.** `io_parallel` holds every tensor in registers and selects each
-neighbor among all the pixels of the grid: a 4 -> 8 channel layer on a 19x14 grid takes 131,000 LUT
-after logic synthesis, and about 15 minutes of C synthesis. `check_hls_config(..., io_type="io_parallel")` warns above
+**Use `io_stream` unless the grid is small.** `io_parallel` holds every tensor in registers, so its cost follows the
+size of the grid: an 8 -> 8 channel layer on a 19x14 grid with `ReuseFactor=7` takes 77,000 LUT and 104,000 FF
+after logic synthesis, and about 12 minutes of C synthesis. `check_hls_config(..., io_type="io_parallel")` warns above
 2048 values in a tensor.
 
 What it brings is latency, set by two keys of the layer, as for hls4ml's own `Conv2D`: `ParallelizationFactor`
@@ -133,9 +133,9 @@ synthesis on an Artix-7):
 
 | `ParallelizationFactor` | `ReuseFactor` | latency (cycles) | DSP | LUT | FF | slack |
 |---|---|---|---|---|---|---|
-| 1 | 1 | 70 | 52 | 7 280 | 7 107 | +1.06 ns |
-| 1 | 7 | 453 | 8 | 14 684 | 6 747 | +0.78 ns |
-| 8 | 7 | 61 | 64 | 9 934 | 8 072 | +0.78 ns |
+| 1 | 1 | 71 | 50 | 7 285 | 8 673 | +0.76 ns |
+| 1 | 7 | 453 | 8 | 5 309 | 9 648 | +1.79 ns |
+| 8 | 7 | 61 | 64 | 6 796 | 12 159 | +1.93 ns |
 
 (`Strategy` makes no difference to the hex layers there.)
 

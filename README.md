@@ -27,7 +27,8 @@ pip install keras-hexagdly[qat]     # + quantization-aware training (HGQ2, Pytho
 pip install keras-hexagdly[hls]     # + FPGA export (hls4ml >= 1.3.0, Python >= 3.10)
 ```
 
-Install the Keras backend of your choice yourself (`tensorflow`, `jax` or `torch`).
+Install the Keras backend of your choice yourself (`tensorflow`, `jax` or `torch`). With JAX 0.12, add `scipy`: Keras
+needs it and JAX no longer installs it.
 
 ## Usage
 

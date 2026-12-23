@@ -532,6 +532,64 @@ def _indices_params(node, params):
     params["n_indices"] = n_tables * table.size
 
 
+def _shifting_window(table, n_pixels):
+    """The window of registers of ``hex_lb_gather``, or None if the taps do not move that way.
+
+    ``table`` is the (output pixels, k) neighbor table, -1 on the border. Partition ``p`` computes
+    the output pixels ``p * n_pixels`` and following. Relative to the input pixel ``p * n_pixels``,
+    each of its taps must come from two places at most (one per column parity), as with stride 1.
+    Returns the first place, the number of places, the two positions of each tap in the window, and
+    which of them each partition reads (1 or 2, 0 on the border).
+    """
+    n_out, k = table.shape
+    taps = table.reshape(n_out // n_pixels, n_pixels * k)
+    inside = taps >= 0
+    if not inside.any():
+        return None
+    places = taps - n_pixels * np.arange(len(taps))[:, None]
+    first = int(places[inside].min())
+    length = int(places[inside].max()) - first + 1
+    positions = np.zeros((taps.shape[1], 2), dtype=np.int64)
+    select = np.zeros(taps.shape, dtype=np.int64)
+    for tap in range(taps.shape[1]):
+        found = np.unique(places[inside[:, tap], tap])
+        if len(found) > 2:
+            return None
+        for i, place in enumerate(found):
+            positions[tap, i:] = place - first
+            select[inside[:, tap] & (places[:, tap] == place), tap] = i + 1
+    return first, length, positions, select
+
+
+# Below this number of partitions, a multiplexer per tap is about as small as the window.
+_MIN_WINDOW_PARTITIONS = 4
+
+
+def _window_params(node, params):
+    """The declarations and tables of the shifting window (io_parallel, stride 1), or nothing."""
+    params["window_members"] = params["window_tables"] = ""
+    if _is_stream(node) or params["stride"] != 1:
+        return
+    if params["n_partitions"] < _MIN_WINDOW_PARTITIONS:
+        return
+    table = np.array(params["indices_vals"].split(","), dtype=np.int64).reshape(-1, params["k"])
+    window = _shifting_window(table, params["n_pixels"])
+    if window is None:
+        return
+    first, length, positions, select = window
+    params["window_members"] = f"""
+    static const bool     shift_window  = true;
+    static const unsigned window_length = {length};
+    static const int      window_min    = {first};
+    static const int      tap_position[{len(positions)}][2];
+    static const unsigned char tap_select[{select.size}];"""
+    name = f"config{node.index}"
+    params["window_tables"] = (
+        f"\nconst int {name}::tap_position[][2] = {{{_int_pairs_csv(positions)}}};"
+        f"\nconst unsigned char {name}::tap_select[] = {{{_int_csv(select)}}};"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Line-buffer strategy — fused HexConvLineBuffer (Conv2d, stride 1)
 #
@@ -654,7 +712,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
     static const unsigned strategy     = nnet::{strategy};
     static const bool     dataflow     = {dataflow};
     static const unsigned n_pixels     = {n_pixels};
-    static const unsigned n_partitions = {n_partitions};
+    static const unsigned n_partitions = {n_partitions};{window_members}
     static const bool     folded       = {folded};
     static const unsigned reuse_factor = {reuse};
     // io_parallel multiplier budget: n_pixels output pixels are computed per
@@ -677,7 +735,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
 const unsigned config{index}::row_map[] = {{{row_map_vals}}};
 const int config{index}::indices[] = {{{indices_vals}}};
 const int config{index}::off_even[][2] = {{{off_even_vals}}};
-const int config{index}::off_odd[][2] = {{{off_odd_vals}}};\n"""
+const int config{index}::off_odd[][2] = {{{off_odd_vals}}};{window_tables}\n"""
 
 hex_conv_linebuffer_function_template = (
     "nnet::hex_conv_linebuffer<{input_t}, {mac_weights_t}, {mac_bias_t}, "
@@ -719,6 +777,7 @@ class HexConvLineBufferConfigTemplate(LayerConfigTemplate):
         params["folded"] = "true" if style != "pipeline" and int(params["reuse"]) > 1 else "false"
         params["row_map_vals"] = _int_csv(node.get_attr("row_map_data"))
         _indices_params(node, params)
+        _window_params(node, params)
         off_even = node.get_attr("off_even_data")
         off_odd = node.get_attr("off_odd_data")
         params["off_even_vals"] = _int_pairs_csv(off_even)
@@ -845,14 +904,14 @@ struct config{index} : nnet::hex_pool_linebuffer_config {{
     static const int      dc_max        = {dc_max};
     static const unsigned reuse_factor  = {reuse};
     static const unsigned n_pixels      = {n_pixels};
-    static const unsigned n_partitions  = {n_partitions};
+    static const unsigned n_partitions  = {n_partitions};{window_members}
     static const int indices[{n_indices}];
     static const int off_even[k][2];
     static const int off_odd[k][2];
 }};
 const int config{index}::indices[] = {{{indices_vals}}};
 const int config{index}::off_even[][2] = {{{off_even_vals}}};
-const int config{index}::off_odd[][2] = {{{off_odd_vals}}};\n"""
+const int config{index}::off_odd[][2] = {{{off_odd_vals}}};{window_tables}\n"""
 
 hex_pool_linebuffer_function_template = (
     "nnet::hex_pool_linebuffer<{input_t}, {output_t}, {config}>({input}, {output});"
@@ -886,6 +945,7 @@ class HexPoolLineBufferConfigTemplate(LayerConfigTemplate):
         params["n_frames"] = node.attributes.get("n_frames", 1)
         _partition_params(node, params)
         _indices_params(node, params)
+        _window_params(node, params)
         off_even = node.get_attr("off_even_data")
         off_odd = node.get_attr("off_odd_data")
         params["off_even_vals"] = _int_pairs_csv(off_even)

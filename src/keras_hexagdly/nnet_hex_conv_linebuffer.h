@@ -104,6 +104,13 @@ struct hex_conv_linebuffer_config {
     // io_parallel: fold the products over reuse_factor cycles explicitly (reuse_factor > 1 in the
     // dataflow style of hls4ml; the pipeline style unrolls every loop, folding included).
     static const bool folded = false;
+    // io_parallel: read the taps from a window of registers that shifts by n_pixels input pixels per
+    // partition (hex_lb_gather, stride 1). window_min: input pixel at window position 0 for the first
+    // partition. For each tap of a partition: the one or two window positions it is read at, and
+    // for each partition, which one (0: border -> zero).
+    static const bool     shift_window  = false;
+    static const unsigned window_length = 1;
+    static const int      window_min    = 0;
     static const unsigned reuse_factor = 1;
     static const unsigned multiplier_limit =
         DIV_ROUNDUP(n_pixels * num_weight_rows * n_chan * n_filt, reuse_factor);
@@ -463,6 +470,99 @@ Pixel:
     }
 }
 
+// Same taps, from a window of registers instead of one multiplexer per tap.
+//
+// The output pixels are computed in raster order. With stride 1 the input pixels that a partition
+// reads are those of the previous one, n_pixels further: the window holds all of them (from the
+// first row of the footprint to the last), shifts by n_pixels per partition, and only its last n_pixels
+// positions are read from the frame. One multiplexer over the partitions per new pixel, whatever the
+// size of the kernel, where hex_lb_gather_partition has one per tap (7 or 19 times more). The first
+// partition loads the whole window, so this costs no cycle. A tap moves between two positions at
+// most, one per parity of the output column.
+template <typename CONFIG_T, class data_T>
+void hex_lb_gather(
+    const data_T input[CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
+    unsigned i_part,
+    data_T window[CONFIG_T::window_length * CONFIG_T::n_chan],
+    data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * CONFIG_T::n_chan],
+    std::true_type  // shift_window
+) {
+    #pragma HLS INLINE
+    constexpr int Cin  = (int)CONFIG_T::n_chan;
+    constexpr int LEN  = (int)CONFIG_T::window_length;
+    constexpr int STEP = (int)CONFIG_T::n_pixels;
+    constexpr int N_IN = (int)(CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width);
+    data_T moved[LEN * Cin];
+    #pragma HLS ARRAY_PARTITION variable=moved complete
+    for (int w = 0; w < LEN; w++) {
+        #pragma HLS UNROLL
+        for (int c = 0; c < Cin; c++) {
+            #pragma HLS UNROLL
+            if (w + STEP < LEN) {
+                const int first = CONFIG_T::window_min + w;
+                data_T loaded = 0;
+                if (first >= 0 && first < N_IN) loaded = input[first * Cin + c];
+                moved[w * Cin + c] = (i_part == 0) ? loaded : window[(w + STEP) * Cin + c];
+            } else {
+                data_T positions[CONFIG_T::n_partitions];
+                #pragma HLS ARRAY_PARTITION variable=positions complete
+                for (int p = 0; p < (int)CONFIG_T::n_partitions; p++) {
+                    #pragma HLS UNROLL
+                    const int idx = p * STEP + CONFIG_T::window_min + w;
+                    if (idx >= 0 && idx < N_IN) {
+                        positions[p] = input[idx * Cin + c];
+                    } else {
+                        positions[p] = 0;
+                    }
+                }
+                moved[w * Cin + c] = positions[i_part];
+            }
+        }
+    }
+    for (int i = 0; i < LEN * Cin; i++) {
+        #pragma HLS UNROLL
+        window[i] = moved[i];
+    }
+    for (int i_pxl = 0; i_pxl < STEP; i_pxl++) {
+        #pragma HLS UNROLL
+        for (int ki = 0; ki < (int)CONFIG_T::k; ki++) {
+            #pragma HLS UNROLL
+            constexpr int K = (int)CONFIG_T::k;
+            ap_uint<2> selections[CONFIG_T::n_partitions];
+            #pragma HLS ARRAY_PARTITION variable=selections complete
+            for (int p = 0; p < (int)CONFIG_T::n_partitions; p++) {
+                #pragma HLS UNROLL
+                selections[p] = CONFIG_T::tap_select[(p * STEP + i_pxl) * K + ki];
+            }
+            const ap_uint<2> selection = selections[i_part];
+            for (int c = 0; c < Cin; c++) {
+                #pragma HLS UNROLL
+                const data_T a = moved[CONFIG_T::tap_position[i_pxl * K + ki][0] * Cin + c];
+                const data_T b = moved[CONFIG_T::tap_position[i_pxl * K + ki][1] * Cin + c];
+                data_T tap = 0;
+                if (selection == 1) {
+                    tap = a;
+                } else if (selection == 2) {
+                    tap = b;
+                }
+                taps[i_pxl][ki * Cin + c] = tap;
+            }
+        }
+    }
+}
+
+template <typename CONFIG_T, class data_T>
+void hex_lb_gather(
+    const data_T input[CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
+    unsigned i_part,
+    data_T window[CONFIG_T::window_length * CONFIG_T::n_chan],
+    data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * CONFIG_T::n_chan],
+    std::false_type  // shift_window
+) {
+    #pragma HLS INLINE
+    hex_lb_gather_partition<CONFIG_T, data_T>(input, i_part, taps);
+}
+
 // Every product of a partition in the same cycle: reuse_factor 1, or the `pipeline` style of
 // hls4ml, whose top-level PIPELINE unrolls every loop (reuse_factor is then the initiation
 // interval of the whole model, and the multiplier limit is what shares the products).
@@ -480,26 +580,119 @@ void hex_conv_linebuffer_impl(
     #pragma HLS ARRAY_PARTITION variable=weights complete
     #pragma HLS ALLOCATION operation instances=mul limit=CONFIG_T::multiplier_limit
 
+    data_T window[CONFIG_T::window_length * CONFIG_T::n_chan];  // hex_lb_gather
+    #pragma HLS ARRAY_PARTITION variable=window complete
+    // With the shifting window, the taps are read one iteration ahead of the products, from registers:
+    // the choice between the two positions of a tap then stays out of the path to a multiplier.
+    constexpr unsigned AHEAD = CONFIG_T::shift_window ? 1 : 0;
+    data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * Cin];
+    #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
+    // Results written to the output one iteration after they are computed, from these registers: the output
+    // has one register per value of the frame, and Vivado copied the last adder in front of each of them.
+    // Not worth an iteration when the frame takes only a few.
+    constexpr unsigned LATE = CONFIG_T::n_partitions >= 4 ? 1 : 0;
+    res_T result[CONFIG_T::n_pixels][Cout];
+    #pragma HLS ARRAY_PARTITION variable=result complete dim=0
 PartitionLoop:
-    for (unsigned i_part = 0; i_part < CONFIG_T::n_partitions; i_part++) {
+    for (unsigned it = 0; it < CONFIG_T::n_partitions + AHEAD + LATE; it++) {
         // No `rewind` here: with it Vitis HLS 2024.2 gives a WRONG RTL when frames follow each other
         // (the gather of the last partitions reads the next frame), while C simulation passes. The
         // co-simulation of a convolution and a Dense layer over a few events shows it.
         #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
-        data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * Cin];
-        #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
-        hex_lb_gather_partition<CONFIG_T, data_T>(input, i_part, taps);
-    PixelLoop:
-        for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
-            #pragma HLS UNROLL
-            res_T res_out[Cout];
-            #pragma HLS ARRAY_PARTITION variable=res_out complete
-            hex_lb_pixel_mac<CONFIG_T, data_T, w_T, b_T, res_T>(taps[i_pxl], weights, bias, res_out);
-        Write:
-            for (unsigned o = 0; o < Cout; o++) {
+        if (AHEAD == 0) {
+            hex_lb_gather<CONFIG_T, data_T>(
+                input, it, window, taps, std::integral_constant<bool, CONFIG_T::shift_window>());
+        }
+        if (LATE == 1 && it >= AHEAD + LATE) {
+        WriteLate:
+            for (unsigned i = 0; i < CONFIG_T::n_pixels * Cout; i++) {
                 #pragma HLS UNROLL
-                output[(i_part * CONFIG_T::n_pixels + i_pxl) * Cout + o] = res_out[o];
+                output[(it - AHEAD - LATE) * CONFIG_T::n_pixels * Cout + i] = result[i / Cout][i % Cout];
             }
+        }
+        if (it >= AHEAD && it < CONFIG_T::n_partitions + AHEAD) {
+            const unsigned i_part = it - AHEAD;
+        PixelLoop:
+            for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
+                #pragma HLS UNROLL
+                res_T res_out[Cout];
+                #pragma HLS ARRAY_PARTITION variable=res_out complete
+                hex_lb_pixel_mac<CONFIG_T, data_T, w_T, b_T, res_T>(taps[i_pxl], weights, bias, res_out);
+            Write:
+                for (unsigned o = 0; o < Cout; o++) {
+                    #pragma HLS UNROLL
+                    if (LATE == 1) {
+                        result[i_pxl][o] = res_out[o];
+                    } else {
+                        output[(i_part * CONFIG_T::n_pixels + i_pxl) * Cout + o] = res_out[o];
+                    }
+                }
+            }
+        }
+        if (AHEAD == 1 && it < CONFIG_T::n_partitions) {
+            hex_lb_gather<CONFIG_T, data_T>(
+                input, it, window, taps, std::integral_constant<bool, CONFIG_T::shift_window>());
+        }
+    }
+}
+
+// Block ir of the ring sums of one pixel times its slice of the weights, summed. As the head of
+// hex_lb_mac_block, but the ring sums have been shifted: block ir is always the first one, read from
+// registers without a multiplexer. The accumulation is a separate step in the loop below.
+template <class w_T, typename CONFIG_T>
+void hex_lb_mac_products(
+    const typename CONFIG_T::ringsum_t ring_sum[CONFIG_T::num_weight_rows * CONFIG_T::n_chan],
+    const w_T block[DIV_ROUNDUP(CONFIG_T::num_weight_rows * CONFIG_T::n_chan, CONFIG_T::reuse_factor)][CONFIG_T::n_filt],
+    typename CONFIG_T::accum_t part[CONFIG_T::n_filt]
+) {
+    #pragma HLS INLINE
+    typedef typename CONFIG_T::accum_t acc_T;
+    typedef typename CONFIG_T::ringsum_t ring_T;
+    constexpr unsigned N_IN   = CONFIG_T::num_weight_rows * CONFIG_T::n_chan;
+    constexpr unsigned IN_PER = DIV_ROUNDUP(N_IN, CONFIG_T::reuse_factor);
+    for (unsigned o = 0; o < CONFIG_T::n_filt; o++) {
+        #pragma HLS UNROLL
+        acc_T sum = 0;
+        for (unsigned j = 0; j < IN_PER; j++) {
+            #pragma HLS UNROLL
+            sum += (acc_T)CONFIG_T::template product<ring_T, w_T>::product(ring_sum[j], block[j][o]);
+        }
+        part[o] = sum;
+    }
+}
+
+// The slice of the weights for block ir, zero beyond the last one (reuse_factor does not divide the
+// number of ring sums).
+//
+// Each weight is chosen among its reuse_factor values, wired first, as the taps are in
+// hex_lb_gather_partition. Read at an address (ir * IN_PER + j) * n_filt + o, the weights went to as many
+// small ROMs as half the reads of a cycle, and Vitis computed the ROM and the row of each address
+// with a division: 124 DSP for that alone with 19 taps, 4 channels and a reuse_factor of 4 (76 ROMs).
+template <class w_T, typename CONFIG_T>
+void hex_lb_weight_block(
+    unsigned ir,
+    w_T weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
+    w_T block[DIV_ROUNDUP(CONFIG_T::num_weight_rows * CONFIG_T::n_chan, CONFIG_T::reuse_factor)][CONFIG_T::n_filt]
+) {
+    #pragma HLS INLINE
+    constexpr unsigned N_IN   = CONFIG_T::num_weight_rows * CONFIG_T::n_chan;
+    constexpr unsigned IN_PER = DIV_ROUNDUP(N_IN, CONFIG_T::reuse_factor);
+    for (unsigned j = 0; j < IN_PER; j++) {
+        #pragma HLS UNROLL
+        for (unsigned o = 0; o < CONFIG_T::n_filt; o++) {
+            #pragma HLS UNROLL
+            w_T choices[CONFIG_T::reuse_factor];
+            #pragma HLS ARRAY_PARTITION variable=choices complete
+            for (unsigned r = 0; r < CONFIG_T::reuse_factor; r++) {
+                #pragma HLS UNROLL
+                const unsigned in_idx = r * IN_PER + j;
+                if (in_idx < N_IN) {
+                    choices[r] = weights[in_idx * CONFIG_T::n_filt + o];
+                } else {
+                    choices[r] = 0;
+                }
+            }
+            block[j][o] = choices[ir];
         }
     }
 }
@@ -507,8 +700,8 @@ PartitionLoop:
 // reuse_factor > 1 in the `dataflow` style: the products folded over reuse_factor cycles BY
 // CONSTRUCTION, as in the io_stream kernels (hex_lb_fused_folded, and the comment of
 // hex_lb_mac_stream_folded for what leaving it to the tool gave). One loop pipelined at II=1, in
-// which a partition takes reuse_factor iterations: the first also gathers its taps and forms the
-// ring sums, the last also writes its pixels.
+// which a partition takes reuse_factor iterations of products; what comes before and after them is
+// done meanwhile for its neighbors (the four steps below).
 template <class data_T, class w_T, class b_T, class res_T, typename CONFIG_T>
 void hex_conv_linebuffer_impl(
     data_T input  [CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
@@ -526,36 +719,64 @@ void hex_conv_linebuffer_impl(
     constexpr unsigned RF     = CONFIG_T::reuse_factor;
     constexpr unsigned IN_PER = DIV_ROUNDUP(N_IN, RF);
 
+    #pragma HLS ARRAY_PARTITION variable=weights complete
     ring_T ring_sum[CONFIG_T::n_pixels][N_IN];
     #pragma HLS ARRAY_PARTITION variable=ring_sum complete dim=0
     acc_T acc[CONFIG_T::n_pixels][Cout];
     #pragma HLS ARRAY_PARTITION variable=acc complete dim=0
-    // The gather is one iteration ahead of the products: the ring sums it leaves are read back from
-    // registers, so the multiplexer over the partitions never chains into the input of a multiplier.
-    ap_uint<hex_lb_bits(RF)> ir = RF - 1;
+    data_T window[CONFIG_T::window_length * CONFIG_T::n_chan];  // hex_lb_gather
+    #pragma HLS ARRAY_PARTITION variable=window complete
+    // Four steps, each one iteration behind the previous one and reading its result from registers:
+    // gather and ring sums, products, accumulation, output. What is in different iterations cannot
+    // be chained by Vitis nor merged by Vivado:
+    //  - the multiplexers of the gather into a multiplier;
+    //  - the sum of the products into the accumulator (it was: 5.3 ns estimated for a 5 ns clock with
+    //    19 taps and 4 channels);
+    //  - the last addition into the output, which is one register per value of the frame: Vivado
+    //    copied the adder in front of each of them (8x8, 4 -> 8 channels, reuse_factor 7: 44 000 of the
+    //    47 000 LUT, where Vitis announced 12 600 in all).
+    acc_T part[CONFIG_T::n_pixels][Cout];
+    #pragma HLS ARRAY_PARTITION variable=part complete dim=0
+    res_T result[CONFIG_T::n_pixels][Cout];
+    #pragma HLS ARRAY_PARTITION variable=result complete dim=0
+    ap_uint<hex_lb_bits(RF)> ir = RF - 1;                         // block of products
+    ap_uint<hex_lb_bits(RF)> ir_acc = 0;                          // block being accumulated
     ap_uint<hex_lb_bits(CONFIG_T::n_partitions)> i_next = 0;  // partition to gather
-    ap_uint<hex_lb_bits(CONFIG_T::n_partitions)> i_part = 0;  // partition being computed
-    bool valid = false;
+    ap_uint<hex_lb_bits(CONFIG_T::n_partitions)> i_part = 0;  // partition being multiplied
+    ap_uint<hex_lb_bits(CONFIG_T::n_partitions)> i_acc = 0;   // partition being accumulated
+    ap_uint<hex_lb_bits(CONFIG_T::n_partitions)> i_out = 0;   // partition to write
+    bool valid = false, valid_acc = false, valid_out = false;
+    // Weights of block ir, chosen one iteration ahead like its ring sums: chosen in the iteration of the
+    // products, they were chained into the multipliers (0.8 to 0.9 ns less slack after logic synthesis).
+    w_T block[IN_PER][Cout];
+    #pragma HLS ARRAY_PARTITION variable=block complete dim=0
 ReuseLoop:
-    for (unsigned it = 0; it < CONFIG_T::n_partitions * RF + 1; it++) {
+    for (unsigned it = 0; it < CONFIG_T::n_partitions * RF + 3; it++) {
         #pragma HLS PIPELINE II=1
         for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
             #pragma HLS UNROLL
-            res_T res_out[Cout];
-            #pragma HLS ARRAY_PARTITION variable=res_out complete
-            hex_lb_mac_block<w_T, b_T, res_T, CONFIG_T>(
-                (unsigned)ir, ring_sum[i_pxl], weights, bias, acc[i_pxl], res_out);
-            if (valid && ir == RF - 1) {
-                for (unsigned o = 0; o < Cout; o++) {
-                    #pragma HLS UNROLL
-                    output[((unsigned)i_part * CONFIG_T::n_pixels + i_pxl) * Cout + o] = res_out[o];
+            for (unsigned o = 0; o < Cout; o++) {
+                #pragma HLS UNROLL
+                if (valid_out) {
+                    output[((unsigned)i_out * CONFIG_T::n_pixels + i_pxl) * Cout + o] = result[i_pxl][o];
                 }
+                const acc_T base = (ir_acc == 0) ? (acc_T)bias[o] : acc[i_pxl][o];
+                const acc_T total = base + part[i_pxl][o];
+                acc[i_pxl][o] = total;
+                result[i_pxl][o] = (res_T)total;
             }
+            hex_lb_mac_products<w_T, CONFIG_T>(ring_sum[i_pxl], block, part[i_pxl]);
         }
+        i_out = i_acc;
+        valid_out = valid_acc && ir_acc == RF - 1;
+        ir_acc = ir;
+        i_acc = i_part;
+        valid_acc = valid;
         if (ir == RF - 1) {
             data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * Cin];
             #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
-            hex_lb_gather_partition<CONFIG_T, data_T>(input, (unsigned)i_next, taps);
+            hex_lb_gather<CONFIG_T, data_T>(
+                input, (unsigned)i_next, window, taps, std::integral_constant<bool, CONFIG_T::shift_window>());
             for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
                 #pragma HLS UNROLL
                 hex_lb_ring_sums<CONFIG_T, data_T>(taps[i_pxl], ring_sum[i_pxl]);
@@ -565,8 +786,16 @@ ReuseLoop:
             valid = true;
             ir = 0;
         } else {
+            for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
+                #pragma HLS UNROLL
+                for (unsigned i = 0; i < N_IN; i++) {  // next block first: see hex_lb_mac_products
+                    #pragma HLS UNROLL
+                    ring_sum[i_pxl][i] = (i + IN_PER < N_IN) ? ring_sum[i_pxl][(i + IN_PER) % N_IN] : (ring_T)0;
+                }
+            }
             ir = ir + 1;
         }
+        hex_lb_weight_block<w_T, CONFIG_T>((unsigned)ir, weights, block);
     }
 }
 
