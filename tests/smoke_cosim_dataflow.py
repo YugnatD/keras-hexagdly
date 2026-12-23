@@ -1,12 +1,15 @@
 """RTL co-simulation of the dataflow hex kernel against its C simulation (not collected by pytest).
 
     python tests/smoke_cosim_dataflow.py OUT_DIR [--dataflow 0|1] [--share ring] [--reuse 1,2]
+    python tests/smoke_cosim_dataflow.py OUT_DIR --parallel 2 [--share ring] [--reuse 4,8]
 
 A small CNN with the structure of the real one (1x1 conv, ReLU, hex conv, ReLU, hex conv with
 stride 2, ReLU, global mean, Dense) goes through hls4ml (io_stream, Vitis) and `build(csim, synth,
 cosim, validation)`: Vitis HLS runs the C simulation, the C synthesis and the RTL co-simulation and
 compares the two result logs ("C/RTL VALIDATION ... Test PASSED"). The flag only changes the hex
 layers' kernel, so running it with --dataflow 0 gives the reference behaviour of the same network.
+--parallel N co-simulates the io_parallel kernels instead, on a smaller grid, with
+ParallelizationFactor=N on the hex layers. --reuse 1,1 runs another kernel: check both.
 Keep the types wide (--precision): once a type overflows, C simulation and RTL do not wrap alike and
 the validation fails whatever the kernel does (this showed as a false "ring sharing fails in RTL").
 Needs Vitis HLS (vitis-run on PATH) and its licence; one Vitis job at a time.
@@ -29,12 +32,16 @@ from keras_hexagdly.hls4ml_handler import register_hex_gather_layers  # noqa: E4
 
 PART = "xc7vx485tffg1927-2"
 HEIGHT, WIDTH, CHANNELS = 12, 10, 4
+PARALLEL_GRID = 8, 6  # io_parallel: smaller, every value is a register
 
 
-def build_model(share_a, share_b, single=False):
-    grid = keras.Input((HEIGHT, WIDTH, CHANNELS), name="x")
-    x = keras.layers.Conv2D(8, 1, name="pointwise")(grid)
-    x = keras.layers.ReLU(name="pointwise_relu")(x)
+def build_model(share_a, share_b, single=False, parallel=False):
+    grid = x = keras.Input((*(PARALLEL_GRID if parallel else (HEIGHT, WIDTH)), CHANNELS), name="x")
+    if not parallel:
+        # In io_parallel, this layer of hls4ml 1.3.0 gives a wrong RTL by itself, without any hex
+        # layer: `rewind` in nnet_conv2d_latency.h (Vitis HLS 2024.2)
+        x = keras.layers.Conv2D(8, 1, name="pointwise")(x)
+        x = keras.layers.ReLU(name="pointwise_relu")(x)
     x = hgly.Conv2d(8, kernel_size=1, share_neighbors=share_a, name="hex_a")(x)
     if single:  # just the first hex layer, averaged: 8 outputs to compare channel by channel
         model = keras.Model(grid, keras.layers.GlobalAveragePooling2D(name="mean")(x))
@@ -50,6 +57,17 @@ def build_model(share_a, share_b, single=False):
     return model
 
 
+def check_results(output_dir):
+    """The RTL gave the values of Keras, event by event: "Test PASSED" only says RTL == C."""
+    simulated = np.loadtxt(os.path.join(output_dir, "tb_data", "rtl_cosim_results.log"), ndmin=2)
+    expected = np.load(os.path.join(output_dir, "tb_output.npy"))
+    if simulated.shape != expected.shape or np.ptp(simulated, axis=0).max() == 0:
+        raise SystemExit(
+            "the test bench did not read its inputs: every event gives the same output"
+        )
+    print(f"RTL against Keras: largest difference {np.abs(simulated - expected).max():.3g}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("output_dir")
@@ -62,9 +80,12 @@ def main():
         "--share-b", choices=["none", "ring"], help="hex_b only (overrides --share)"
     )
     parser.add_argument("--reuse", default="1,2", help="ReuseFactor of hex_a,hex_b")
-    parser.add_argument("--events", type=int, default=6)
+    parser.add_argument("--events", type=int, default=12)
     parser.add_argument(
         "--single", action="store_true", help="only hex_a + global mean (8 outputs)"
+    )
+    parser.add_argument(
+        "--parallel", type=int, default=0, metavar="N", help="io_parallel, N pixels per iteration"
     )
     parser.add_argument(
         "--mean-accum", help="accumulator type of the global mean, e.g. ap_fixed<32,22>"
@@ -80,7 +101,10 @@ def main():
     share = {"none": False, "ring": "ring"}
     patched = patch_model_for_hls(
         build_model(
-            share[args.share_a or args.share], share[args.share_b or args.share], args.single
+            share[args.share_a or args.share],
+            share[args.share_b or args.share],
+            args.single,
+            bool(args.parallel),
         )
     )
     config = hls4ml.utils.config_from_keras_model(
@@ -91,29 +115,37 @@ def main():
         ("hex_a_linebuffer", "hex_b_linebuffer"), map(int, args.reuse.split(","))
     ):
         config["LayerName"][name].update(ReuseFactor=reuse, Strategy="Latency")
-        if args.dataflow:
+        if args.parallel:
+            config["LayerName"][name]["ParallelizationFactor"] = args.parallel
+        elif args.dataflow:
             config["LayerName"][name]["Dataflow"] = True
 
     if args.mean_accum:
         config["LayerName"]["mean"] = {"Precision": {"accum": args.mean_accum}}
 
-    x = np.random.default_rng(1).integers(0, 32, (args.events, HEIGHT, WIDTH, CHANNELS))
+    x = np.random.default_rng(1).integers(0, 32, (args.events, *patched.input_shape[1:]))
     os.makedirs(args.output_dir, exist_ok=True)
     data_path = os.path.join(args.output_dir, "tb_input.npy")
     np.save(data_path, x.astype("float32").reshape(args.events, -1))
+    # hls4ml's test bench reads the inputs only when it also gets the expected outputs: without this
+    # file it simulates zeros, and a kernel that ignores its input passes
+    expected_path = os.path.join(args.output_dir, "tb_output.npy")
+    np.save(expected_path, patched.predict(x.astype("float32"), verbose=0).reshape(args.events, -1))
     hls_model = hls4ml.converters.convert_from_keras_model(
         patched,
         hls_config=config,
-        io_type="io_stream",
+        io_type="io_parallel" if args.parallel else "io_stream",
         backend="Vitis",
         output_dir=args.output_dir,
         part=PART,
         clock_period=5,
         project_name="m",
         input_data_tb=data_path,
+        output_data_tb=expected_path,
     )
     hls_model.compile()
     hls_model.build(csim=True, synth=True, cosim=True, validation=True, export=False)
+    check_results(args.output_dir)
 
 
 if __name__ == "__main__":

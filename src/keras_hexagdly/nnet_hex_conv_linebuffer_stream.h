@@ -846,89 +846,6 @@ MacPixels:
     }
 }
 
-// Ring fold of the taps of one pixel: K taps -> num_weight_rows sums per input channel (a rename
-// without weight sharing). Same operations as the head of hex_lb_pixel_mac_reuse.
-template <typename CONFIG_T, class dval>
-void hex_lb_ring_sums(
-    const dval t[CONFIG_T::k * CONFIG_T::n_chan],
-    typename CONFIG_T::ringsum_t ring_sum[CONFIG_T::num_weight_rows * CONFIG_T::n_chan]
-) {
-    #pragma HLS INLINE
-    typedef typename CONFIG_T::ringsum_t ring_T;
-    constexpr unsigned Cin  = CONFIG_T::n_chan;
-    constexpr unsigned N_IN = CONFIG_T::num_weight_rows * Cin;
-    ring_T rs[N_IN];
-    #pragma HLS ARRAY_PARTITION variable=rs complete
-    for (unsigned rc = 0; rc < N_IN; rc++) {
-        #pragma HLS UNROLL
-        rs[rc] = (ring_T)0;
-    }
-    for (unsigned ki = 0; ki < CONFIG_T::k; ki++) {
-        #pragma HLS UNROLL
-        const unsigned row = CONFIG_T::row_map[ki];
-        for (unsigned c = 0; c < Cin; c++) {
-            #pragma HLS UNROLL
-            rs[row * Cin + c] += (ring_T)t[ki * Cin + c];
-        }
-    }
-    for (unsigned rc = 0; rc < N_IN; rc++) {
-        #pragma HLS UNROLL
-        ring_sum[rc] = rs[rc];
-    }
-}
-
-// MAC iteration ir of one pixel, for the folded loops: block ir of the ring sums times its slice of
-// the weights, added to the accumulators (which start from the bias at ir == 0). `tok` receives the
-// accumulators cast to the output type; it is the pixel once ir == reuse_factor - 1. Same
-// operations, in the same order, as one iteration of the ReuseLoop of hex_lb_pixel_mac_reuse.
-template <class w_T, class b_T, class res_T, typename CONFIG_T>
-void hex_lb_mac_block(
-    unsigned ir,
-    const typename CONFIG_T::ringsum_t ring_sum[CONFIG_T::num_weight_rows * CONFIG_T::n_chan],
-    w_T weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
-    b_T bias[CONFIG_T::n_filt],
-    typename CONFIG_T::accum_t acc[CONFIG_T::n_filt],
-    res_T &tok
-) {
-    #pragma HLS INLINE
-    typedef typename CONFIG_T::accum_t acc_T;
-    typedef typename CONFIG_T::ringsum_t ring_T;
-    constexpr unsigned Cout   = CONFIG_T::n_filt;
-    constexpr unsigned N_IN   = CONFIG_T::num_weight_rows * CONFIG_T::n_chan;
-    constexpr unsigned IN_PER = DIV_ROUNDUP(N_IN, CONFIG_T::reuse_factor);
-    // The products of this iteration are summed on their own, then added to acc once: the
-    // loop-carried path is a single adder.
-    acc_T part[Cout];
-    #pragma HLS ARRAY_PARTITION variable=part complete
-    for (unsigned o = 0; o < Cout; o++) {
-        #pragma HLS UNROLL
-        part[o] = (acc_T)0;
-    }
-    // The inputs and weights of iteration ir are read at the index ir * IN_PER + j, as in the
-    // ReuseLoop of hex_lb_pixel_mac_reuse. Do NOT replace this by an explicit reuse_factor:1
-    // selection over constant indices (`if (ir == r) w = weights[r * IN_PER + j ...]`): that form
-    // passed every C-simulation test and gave a WRONG RTL (constant outputs) in co-simulation
-    // with Vitis HLS 2024.2 (tests/smoke_cosim_dataflow.py --reuse 4,8), while this one passes.
-    for (unsigned j = 0; j < IN_PER; j++) {
-        #pragma HLS UNROLL
-        const unsigned in_idx = ir * IN_PER + j;
-        if (in_idx < N_IN) {  // only bites when RF does not divide N_IN
-            const ring_T s = ring_sum[in_idx];
-            for (unsigned o = 0; o < Cout; o++) {
-                #pragma HLS UNROLL
-                part[o] += (acc_T)CONFIG_T::template product<ring_T, w_T>::product(
-                    s, weights[in_idx * Cout + o]);
-            }
-        }
-    }
-    for (unsigned o = 0; o < Cout; o++) {
-        #pragma HLS UNROLL
-        const acc_T base = (ir == 0) ? (acc_T)bias[o] : acc[o];
-        acc[o] = base + part[o];
-        tok[o] = (typename res_T::value_type)acc[o];
-    }
-}
-
 // The fused kernel in the latency strategy with reuse_factor > 1: one loop pipelined at II=1 in
 // which an input token takes reuse_factor iterations. The first reads the pixel, moves the window
 // and, when this token emits an output pixel, forms its ring sums; the reuse_factor MAC iterations
@@ -982,7 +899,7 @@ Traverse:
         if (emitting) {
             res_T tok;
             PRAGMA_DATA_PACK(tok)
-            hex_lb_mac_block<w_T, b_T, res_T, CONFIG_T>((unsigned)ir, ring_sum, weights, bias, acc, tok);
+            hex_lb_mac_block<w_T, b_T, typename res_T::value_type, CONFIG_T>((unsigned)ir, ring_sum, weights, bias, acc, tok);
             if (ir == RF - 1) output.write(tok);
         }
         if (ir == RF - 1) {
@@ -1073,7 +990,7 @@ MacSteps:
             const unsigned ir = (unsigned)step - (TB::COUNT - 1);
             res_T tok;
             PRAGMA_DATA_PACK(tok)
-            hex_lb_mac_block<w_T, b_T, res_T, CONFIG_T>(ir, ring_sum, weights, bias, acc, tok);
+            hex_lb_mac_block<w_T, b_T, typename res_T::value_type, CONFIG_T>(ir, ring_sum, weights, bias, acc, tok);
             if (ir == RF - 1) output.write(tok);
         }
         if (step == STEPS - 1) {

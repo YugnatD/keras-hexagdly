@@ -3,54 +3,7 @@
 
 #include "nnet_common.h"
 #include "nnet_helpers.h"
-
-// Which output pixel, if any, the traversal emits at the iteration whose read head is
-// rr = r - 1 - dr_max rows and ce = c - dc_max columns past it: (rr / S, ce / S) when both
-// are multiples of the stride and inside the output grid. Shared by the conv and pool
-// stream kernels.
-//
-// With a stride that is a power of two the division and the modulo are a shift and a mask.
-// With any other stride (3...) Vitis built real dividers in the traversal loop: measured at
-// stride 3 on a 9x9x2 window, a pipeline 39 stages deep with 4 DSP and 4972 FF; decoding
-// rr == o*S against every output row o (compile-time constants) instead gives 5 stages,
-// 0 DSP and 1020 FF, for the same values.
-#ifndef NNET_HEX_LB_EMIT_INDEX_
-#define NNET_HEX_LB_EMIT_INDEX_
-namespace nnet {
-template <typename CONFIG_T> bool hex_lb_emit_index(int rr, int ce, int &oh, int &ow) {
-    #pragma HLS INLINE
-    constexpr int S  = (int)CONFIG_T::stride;
-    constexpr int OH = (int)CONFIG_T::out_height;
-    constexpr int OW = (int)CONFIG_T::out_width;
-    if ((S & (S - 1)) == 0) {
-        oh = rr / S;
-        ow = ce / S;
-        return rr >= 0 && (rr % S) == 0 && oh < OH && ce >= 0 && (ce % S) == 0 && ow < OW;
-    }
-    bool row_hit = false, col_hit = false;
-    oh = 0;
-    ow = 0;
-    for (int o = 0; o < OH; o++) {
-        #pragma HLS UNROLL
-        if (rr == o * S) {
-            row_hit = true;
-            oh = o;
-        }
-    }
-    for (int o = 0; o < OW; o++) {
-        #pragma HLS UNROLL
-        if (ce == o * S) {
-            col_hit = true;
-            ow = o;
-        }
-    }
-    return row_hit && col_hit;
-}
-
-// Bits needed to count from 0 to n - 1 (at least 1).
-constexpr int hex_lb_bits(unsigned n) { return n <= 2 ? 1 : 1 + hex_lb_bits((n + 1) / 2); }
-} // namespace nnet
-#endif
+#include "nnet_hex_conv_linebuffer.h" // hex_lb_emit_index, hex_lb_bits, hex_lb_gather_partition
 
 // Fused hexagonal neighbor max-pool for the "linebuffer" export strategy —
 // io_parallel variant + the shared per-pixel max body reused by the io_stream
@@ -71,7 +24,7 @@ struct hex_pool_linebuffer_config {
     static const unsigned out_height = 8;
     static const unsigned out_width  = 8;
     static const unsigned stride     = 1;
-    // io_stream only: frames streamed back to back (see hex_conv_linebuffer_config).
+    // Frames one after the other (see hex_conv_linebuffer_config).
     static const unsigned n_frames   = 1;
     static const int      dr_max     = 1;
     static const unsigned n_chan     = 1;   // channels pass through
@@ -87,7 +40,11 @@ struct hex_pool_linebuffer_config {
 
     static const unsigned reuse_factor = 1;
 
-    static const int indices[out_height * out_width * k];
+    // io_parallel only: output pixels per iteration, as for the convolution.
+    static const unsigned n_pixels     = 1;
+    static const unsigned n_partitions = 64;
+
+    static const int indices[n_frames * out_height * out_width * k];
     static const int off_even[k][2];
     static const int off_odd[k][2];
 };
@@ -117,34 +74,32 @@ void hex_lb_pixel_max(
     }
 }
 
-// io_parallel fused gather + max (fallback; same cost as strategy="gather").
+// io_parallel: gather + max over the whole registered frame, n_pixels output pixels per cycle.
 template <class data_T, class res_T, typename CONFIG_T>
 void hex_pool_linebuffer(
-    data_T input  [CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
-    res_T  output [CONFIG_T::out_height * CONFIG_T::out_width * CONFIG_T::n_chan]
+    data_T input  [CONFIG_T::n_frames * CONFIG_T::in_height * CONFIG_T::in_width * CONFIG_T::n_chan],
+    res_T  output [CONFIG_T::n_pixels * CONFIG_T::n_partitions * CONFIG_T::n_chan]
 ) {
-    constexpr unsigned N_OUT = CONFIG_T::out_height * CONFIG_T::out_width;
-    constexpr unsigned C     = CONFIG_T::n_chan;
+    constexpr unsigned C = CONFIG_T::n_chan;
+    static_assert(CONFIG_T::n_frames * CONFIG_T::out_height * CONFIG_T::out_width ==
+                      CONFIG_T::n_pixels * CONFIG_T::n_partitions,
+                  "hex_pool_linebuffer: n_pixels must divide the number of output pixels");
 
-PoolPixel:
-    for (unsigned n = 0; n < N_OUT; n++) {
+PartitionLoop:
+    for (unsigned i_part = 0; i_part < CONFIG_T::n_partitions; i_part++) {
         #pragma HLS PIPELINE II=1
-        data_T taps[CONFIG_T::k * C];
-        #pragma HLS ARRAY_PARTITION variable=taps complete
-        for (unsigned ki = 0; ki < CONFIG_T::k; ki++) {
+        data_T taps[CONFIG_T::n_pixels][CONFIG_T::k * C];
+        #pragma HLS ARRAY_PARTITION variable=taps complete dim=0
+        hex_lb_gather_partition<CONFIG_T, data_T>(input, i_part, taps);
+        for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
             #pragma HLS UNROLL
-            const int idx = CONFIG_T::indices[n * CONFIG_T::k + ki];
+            res_T res_out[C];
+            #pragma HLS ARRAY_PARTITION variable=res_out complete
+            hex_lb_pixel_max<CONFIG_T, data_T, res_T>(taps[i_pxl], res_out);
             for (unsigned c = 0; c < C; c++) {
                 #pragma HLS UNROLL
-                taps[ki * C + c] = (idx >= 0) ? input[(unsigned)idx * C + c] : (data_T)0;
+                output[(i_part * CONFIG_T::n_pixels + i_pxl) * C + c] = res_out[c];
             }
-        }
-        res_T res_out[C];
-        #pragma HLS ARRAY_PARTITION variable=res_out complete
-        hex_lb_pixel_max<CONFIG_T, data_T, res_T>(taps, res_out);
-        for (unsigned c = 0; c < C; c++) {
-            #pragma HLS UNROLL
-            output[n * C + c] = res_out[c];
         }
     }
 }

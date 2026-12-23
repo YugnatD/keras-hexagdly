@@ -1,5 +1,6 @@
 """Edge cases found by an audit of the layers: each test pins one of them."""
 
+import re
 import warnings
 
 import numpy as np
@@ -244,30 +245,32 @@ def test_the_patched_layers_do_not_spread_a_non_finite_value_to_the_border():
     np.testing.assert_array_equal(patched.reshape(reference.shape), reference)
 
 
-def test_registration_covers_both_backends_and_a_later_call_adds_one():
+def test_registration_covers_the_xilinx_backends_and_a_later_call_adds_one():
     pytest.importorskip("hls4ml")
     from keras_hexagdly import hls4ml_handler
 
     hls4ml_handler.register_hex_gather_layers("Vivado")
     hls4ml_handler.register_hex_gather_layers("Vitis")  # used to return early: already registered
     hls4ml_handler.register_hex_gather_layers()
-    assert {"Vivado", "Vitis"} <= hls4ml_handler._registered_backends
+    assert {"Vivado", "Vitis", "VivadoAccelerator"} <= hls4ml_handler._registered_backends
 
 
 def test_registering_one_backend_gives_the_other_its_kernel_sources():
     """An explicit "Vivado" followed by a Vitis conversion used to miss the headers, and the
-    default registration put the templates in both flows, formatting every layer twice."""
+    default registration put the templates in both flows, formatting every layer twice. Vitis only
+    has the function calls, which MultiModelGraph needs."""
     hls4ml = pytest.importorskip("hls4ml")
     from hls4ml.model.optimizer import get_backend_passes
 
     from keras_hexagdly import hls4ml_handler
 
     hls4ml_handler.register_hex_gather_layers("Vivado")
-    for name in ("Vivado", "Vitis"):
+    for name in ("Vivado", "Vitis", "VivadoAccelerator"):
         sources = hls4ml.backends.get_backend(name).get_custom_source()
         assert any(str(dst).endswith("nnet_hex_conv_linebuffer_stream.h") for dst in sources), name
     assert any("hexconvlinebuffer" in p.lower() for p in get_backend_passes("vivado"))
-    assert not any("hexconvlinebuffer" in p.lower() for p in get_backend_passes("vitis"))
+    vitis = [p for p in get_backend_passes("vitis") if "hexconvlinebuffer" in p.lower()]
+    assert vitis and all("function" in p for p in vitis)
 
 
 def _checked_config(strategy, reuse, flatten=True):
@@ -312,6 +315,90 @@ def test_check_hls_config_reads_layer_type_entries_and_knows_the_dataflow_kernel
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert check_hls_config(dataflow, patched) == []
+
+
+def _float_chain(layer_types=None, model_types="ap_fixed<24,12>", dense_activation="relu"):
+    """Two hex convolutions and two Dense with every type left to ``auto``, as hls4ml's
+    ``config_from_keras_model(granularity="name")`` writes them, and the exported model."""
+    from keras_hexagdly.hls4ml_ext import patch_model_for_hls
+
+    x = inputs = keras.Input((8, 8, 1))
+    x = hgly.Conv2d(4, 1, activation="relu", name="conv1")(x)
+    x = hgly.MaxPool2d(pool_size=1, strides=2, name="pool")(x)
+    x = hgly.Conv2d(4, 1, activation="relu", name="conv2")(x)
+    x = keras.layers.Flatten()(x)
+    x = keras.layers.Dense(8, activation=dense_activation, name="fc1")(x)
+    model = keras.Model(inputs, keras.layers.Dense(3, name="logits")(x))
+    # hls4ml ignores a bias that is all zeros
+    for layer in model.layers:
+        if getattr(layer, "bias", None) is not None:
+            layer.bias.assign(np.full(layer.bias.shape, 0.1))
+    patched = patch_model_for_hls(model)
+    names = [layer.name for layer in patched.layers] + ["fc1_relu"]
+    config = {
+        "Model": {"Precision": model_types, "ReuseFactor": 1, "Strategy": "Resource"},
+        "LayerName": {name: {"Precision": {"result": "auto"}} for name in names},
+    }
+    for name, value in (layer_types or {}).items():
+        config["LayerName"][name]["Precision"] = value
+    return config, patched
+
+
+def _adding_up(config, patched):
+    from keras_hexagdly.hls4ml_ext import check_hls_config
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        issues = [issue for issue in check_hls_config(config, patched) if "add up" in issue]
+    assert len(issues) == sum("add up" in str(w.message) for w in caught) <= 1
+    listed = issues[0].split(". ")[0] if issues else ""
+    return {name: int(width) for name, width in re.findall(r"(\w+) (\d+) bits", listed)}
+
+
+def test_check_hls_config_warns_when_auto_results_add_up():
+    """Each layer left to ``auto`` starts from the width of the one before it."""
+    widths = _adding_up(*_float_chain())
+    assert list(widths)[:3] == ["conv1_linebuffer", "conv2_linebuffer", "fc1"]
+    # 7 taps of one channel, then of four: 12 + 12 + 3 and 12 + 27 + 5 integer bits, 12 fraction
+    assert widths["conv1_linebuffer"] == 39 and widths["conv2_linebuffer"] == 56
+    assert widths["fc1"] > 80
+    # the activation of fc1 comes back to the model default: nothing adds up in the last layer
+    assert "logits" not in widths
+    assert "logits" in _adding_up(*_float_chain(dense_activation=None))
+
+
+@pytest.mark.parametrize(
+    "layer_types, model_types",
+    [
+        ({f"conv{n}_linebuffer": {"result": "ap_fixed<24,12>"} for n in (1, 2)}, "ap_fixed<24,12>"),
+        ({f"conv{n}_linebuffer": "ap_fixed<24,12>" for n in (1, 2)}, "ap_fixed<24,12>"),
+        ({}, {"default": "fixed<24,12>", "maximum": "fixed<24,12>"}),
+        ({}, None),
+    ],
+    ids=["result", "layer type", "maximum", "no precision"],
+)
+def test_check_hls_config_is_silent_once_the_widths_are_chosen(layer_types, model_types):
+    assert _adding_up(*_float_chain(layer_types, model_types)) == {}
+
+
+def test_the_widths_of_check_hls_config_are_those_of_hls4ml(tmp_path):
+    hls4ml = pytest.importorskip("hls4ml")
+    from keras_hexagdly.hls4ml_handler import register_hex_gather_layers
+
+    register_hex_gather_layers("Vitis")
+    _, patched = _float_chain(dense_activation=None)
+    config = hls4ml.utils.config_from_keras_model(patched, granularity="name")
+    widths = _adding_up(config, patched)
+    converted = hls4ml.converters.convert_from_keras_model(
+        patched,
+        hls_config=config,
+        io_type="io_stream",
+        backend="Vitis",
+        output_dir=str(tmp_path / "widths"),
+    )
+    real = {n.name: n.get_output_variable().type.precision.width for n in converted.get_layers()}
+    assert list(widths) == ["conv1_linebuffer", "conv2_linebuffer", "fc1", "logits"]
+    assert widths == {name: real[name] for name in widths}
 
 
 # ---- third audit --------------------------------------------------------------------------
@@ -388,6 +475,31 @@ def test_a_custom_kernel_layer_keeps_trainable_false_through_its_config():
     clone = hgly.Conv2d_CustomKernel.from_config(layer.get_config())
     clone(np.zeros((1, 5, 5, 1), "float32"))
     assert clone.trainable_weights == []
+    # and it can be thawed, as the original can: its kernels used to come back untrainable
+    layer(np.zeros((1, 5, 5, 1), "float32"))
+    layer.trainable = clone.trainable = True
+    assert len(clone.trainable_weights) == len(layer.trainable_weights) == 2
+
+
+@pytest.mark.parametrize("trainable", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+@pytest.mark.parametrize("cls", [hgly.Conv2d_CustomKernel, hgly.Conv3d_CustomKernel])
+def test_a_custom_kernel_layer_round_trips_through_a_saved_model(cls, frozen, trainable, tmp_path):
+    shape = (5, 5, 1) if cls is hgly.Conv2d_CustomKernel else (3, 5, 5, 1)
+    inp = keras.Input(shape)
+    layer = cls(trainable=trainable, name="c")
+    model = keras.Model(inp, layer(inp))
+    layer.trainable = not frozen
+    model.save(tmp_path / "model.keras")
+    loaded = keras.models.load_model(tmp_path / "model.keras")
+    copy = loaded.get_layer("c")
+    assert copy.trainable is layer.trainable
+    assert len(copy.trainable_weights) == (2 if trainable and not frozen else 0)
+    copy.trainable = True
+    assert len(copy.trainable_weights) == (2 if trainable else 0)
+    for a, b in zip(layer.weights, copy.weights):
+        assert a.name == b.name
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
 def test_offset_tables_are_checked_against_the_border_of_the_table():
@@ -458,6 +570,138 @@ def test_verify_against_warns_about_a_model_in_training_mode():
     linear.train()
     with pytest.warns(UserWarning, match="training mode"):
         verify_against(model, linear, np.zeros((1, 3), "float32"))
+
+
+def _batch_norm_state(prefix, channels, seed=0):
+    rng = np.random.default_rng(seed)
+    names = ("weight", "bias", "running_mean", "running_var")
+    state = {f"{prefix}.{name}": rng.uniform(0.5, 2, channels).astype("float32") for name in names}
+    state[f"{prefix}.num_batches_tracked"] = np.array(7)
+    return state
+
+
+def test_a_model_with_batch_normalization_loads_from_pytorch():
+    """BN after a hex convolution, and after a Flatten, where its features change order too."""
+    torch = pytest.importorskip("torch")
+    hexagdly = pytest.importorskip("hexagdly")
+    from keras_hexagdly.torch_interop import verify_against
+
+    net = torch.nn.Sequential(
+        hexagdly.Conv2d(2, 3, 1, 1, True),
+        torch.nn.BatchNorm2d(3),
+        torch.nn.ReLU(),
+        torch.nn.Flatten(),
+        torch.nn.BatchNorm1d(3 * 6 * 5),
+        torch.nn.Linear(3 * 6 * 5, 4),
+    )
+    x = np.random.default_rng(0).normal(size=(16, 2, 6, 5)).astype("float32")
+    net.to("cpu").train()
+    with torch.no_grad():
+        for _ in range(3):  # statistics and scales that are not the initial ones
+            net(torch.as_tensor(x))
+        for layer in (net[1], net[4]):
+            layer.weight.uniform_(0.5, 2)
+            layer.bias.normal_()
+    net.eval()
+
+    def build(epsilon):
+        inp = keras.Input((6, 5, 2))
+        h = hgly.Conv2d(3, 1, name="conv")(inp)
+        h = keras.layers.BatchNormalization(epsilon=epsilon, name="bn2d")(h)
+        h = keras.layers.Flatten()(keras.layers.ReLU()(h))
+        h = keras.layers.BatchNormalization(epsilon=epsilon, name="bn1d")(h)
+        return keras.Model(inp, keras.layers.Dense(4, name="fc")(h))
+
+    mapping = {"conv": "0", "bn2d": "1", "bn1d": "4", "fc": "5"}
+    model = load_torch_state_dict(build(1e-5), net.state_dict(), mapping)
+    verify_against(model, net, x, atol=1e-4)
+    with pytest.warns(UserWarning, match="epsilon is 0.001"):
+        load_torch_state_dict(build(1e-3), net.state_dict(), mapping)
+
+
+def test_a_batch_normalization_that_does_not_match_is_refused():
+    def load(state, **options):
+        inp = keras.Input((4, 4, 3))
+        bn = keras.layers.BatchNormalization(epsilon=1e-5, name="bn", **options)
+        return load_torch_state_dict(keras.Model(inp, bn(inp)), state, {"bn": "bn"})
+
+    state = _batch_norm_state("bn", 3)
+    model = load(state)
+    for variable, name in (("gamma", "weight"), ("moving_variance", "running_var")):
+        value = np.asarray(getattr(model.get_layer("bn"), variable))
+        np.testing.assert_array_equal(value, state[f"bn.{name}"])
+    with pytest.raises(ValueError, match="same architecture|not the same"):
+        load(_batch_norm_state("bn", 4))
+    with pytest.raises(ValueError, match="scale=False"):
+        load(state, scale=False)
+    with pytest.raises(ValueError, match="axis"):
+        load(_batch_norm_state("bn", 4), axis=1)
+    without_affine = {k: v for k, v in state.items() if "running" in k}
+    load(without_affine, scale=False, center=False)
+    with pytest.raises(KeyError, match="affine=False"):
+        load(without_affine)
+
+
+def test_ignore_names_the_layers_whose_weights_are_set_by_hand():
+    def build():
+        inp = keras.Input((4, 4, 2))
+        h = keras.layers.DepthwiseConv2D(3, name="other")(inp)
+        return keras.Model(inp, keras.layers.Dense(1, name="fc")(keras.layers.Flatten()(h)))
+
+    state = {"fc.weight": np.ones((1, 8), "float32"), "fc.bias": np.ones(1, "float32")}
+    model = build()
+    before = np.asarray(model.get_layer("fc").kernel).copy()
+    with pytest.raises(ValueError, match="`ignore`"):
+        load_torch_state_dict(model, state, {"fc": "fc"})
+    with pytest.raises(NotImplementedError, match="`ignore`"):
+        load_torch_state_dict(model, state, {"fc": "fc", "other": "other"})
+    np.testing.assert_array_equal(np.asarray(model.get_layer("fc").kernel), before)  # untouched
+    with pytest.raises(ValueError, match="both"):
+        load_torch_state_dict(model, state, {"fc": "fc"}, ignore=["fc", "other"])
+    with pytest.raises(ValueError):
+        load_torch_state_dict(model, state, {"fc": "fc"}, ignore=["other", "misspelled"])
+    load_torch_state_dict(model, state, {"fc": "fc"}, ignore="other")
+    np.testing.assert_array_equal(np.asarray(model.get_layer("fc").kernel), 1)
+
+
+def _verify_outputs(y_keras, y_torch):
+    """verify_against on two models that return these arrays whatever their input."""
+    torch = pytest.importorskip("torch")
+    from keras_hexagdly.torch_interop import verify_against
+
+    class Constant(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_tensor(np.asarray(y_torch, "float32"))
+
+    class KerasModel:
+        def predict(self, x, verbose=0):
+            return np.asarray(y_keras, "float32")
+
+    return verify_against(KerasModel(), Constant().eval(), np.zeros((1, 1, 4, 4), "float32"))
+
+
+def test_verify_against_refuses_nan():
+    good, bad = np.ones((1, 3)), np.array([[1.0, np.nan, 1.0]])
+    with pytest.raises(AssertionError, match="Keras model returns 1 NaN"):
+        _verify_outputs(bad, good)
+    with pytest.raises(AssertionError, match="PyTorch model returns 1 NaN"):
+        _verify_outputs(good, bad)
+    with pytest.raises(AssertionError, match="NaN or infinite"):
+        _verify_outputs(good * np.inf, good * np.inf)
+    with pytest.raises(AssertionError, match="disagree"):
+        _verify_outputs(good, 2 * good)
+
+
+def test_verify_against_compares_the_shapes():
+    for keras_shape, torch_shape in (((1, 1), (1, 5)), ((1, 8, 2), (1, 16)), ((2, 3), (3, 2))):
+        with pytest.raises(AssertionError, match="different shapes"):
+            _verify_outputs(np.zeros(keras_shape), np.zeros(torch_shape))
+    # the same values in the same order: only axes of length one differ
+    assert _verify_outputs(np.zeros((4, 1)), np.zeros(4)) == 0
+    assert _verify_outputs(np.zeros((2, 3)), np.zeros((2, 3, 1, 1))) == 0
+    # channels first on the PyTorch side
+    y = np.arange(24.0).reshape(1, 2, 3, 4)
+    assert _verify_outputs(np.transpose(y, (0, 2, 3, 1)), y) == 0
 
 
 def test_kernel_plots_show_quantized_and_pruned_weights():

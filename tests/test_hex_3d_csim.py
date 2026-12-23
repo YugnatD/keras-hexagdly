@@ -150,6 +150,11 @@ def test_a_small_3d_network_equals_keras(tmp_path):
     np.testing.assert_allclose(simulated, reference, atol=1e-4)  # float32 sums on the Keras side
 
 
-def test_the_3d_layers_are_refused_under_io_parallel(tmp_path):
-    with pytest.raises(NotImplementedError, match="io_stream only"):
-        simulate(tmp_path, lambda x: hgly.Conv3d(2, kernel_size=(2, 1))(x), io="io_parallel")
+@pytest.mark.parametrize("reuse,padding,strides", [(1, "same", (1, 1)), (3, "valid", (2, 2))])
+def test_a_3d_network_equals_keras_in_io_parallel(tmp_path, reuse, padding, strides):
+    def network(x):
+        y = hgly.Conv3d(3, kernel_size=(2, 1), strides=strides, depth_padding=padding)(x)
+        return hgly.MaxPool3d(kernel_size=(2, 1), strides=(1, 1))(y)
+
+    simulated, reference = simulate(tmp_path, network, (5, 6, 4, 2), reuse=reuse, io="io_parallel")
+    np.testing.assert_allclose(simulated.reshape(reference.shape), reference, atol=1e-4)

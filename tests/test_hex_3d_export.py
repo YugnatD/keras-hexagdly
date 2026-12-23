@@ -126,13 +126,12 @@ def test_layers_hls4ml_mishandles_after_a_3d_layer_are_refused(which):
     patch_model_for_hls(keras.Model(inp, keras.layers.BatchNormalization()(flat)))
 
 
-def test_check_hls_config_refuses_the_3d_layers_under_io_parallel():
+def test_check_hls_config_accepts_the_3d_layers_in_both_io_types():
     from keras_hexagdly.hls4ml_ext import check_hls_config
 
     inp = keras.Input((D, H, W, C))
     patched = patch_model_for_hls(keras.Model(inp, hgly.MaxPool3d((2, 1))(inp)))
-    with pytest.raises(NotImplementedError, match="io_stream"):
-        check_hls_config({"Model": {}}, patched, io_type="io_parallel", allow_unvalidated=True)
+    assert check_hls_config({"Model": {}}, patched, io_type="io_parallel") == []
     assert check_hls_config({"Model": {}}, patched) == []
 
 

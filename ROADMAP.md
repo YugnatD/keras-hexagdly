@@ -91,10 +91,8 @@ the export faithful for that case (or `freeze` merge the two quantizers itself) 
 
 **Per-channel and per-element activation quantizers** (HGQ2's default granularity) were tried: hls4ml refuses
 them in `io_stream` (`Heterogenous quantization for activations is only supported with IOType=io_parallel`,
-in its `hgq_proxy_model.py`), a limit of hls4ml, not of the exported layers. In `io_parallel` the exported hex
-nodes, whose output array is flattened to (pixels, channels), do not match the (H, W, C) masks of such
-quantizers (`assert k.ndim == lk.ndim` in `bit_exact.py`): giving the nodes an (H, W, C) output shape would
-be the first step, but `io_parallel` is not a validated path for these kernels.
+in its `hgq_proxy_model.py`), a limit of hls4ml, not of the exported layers. In `io_parallel` they work since
+the hex nodes have an (H, W, C) output shape, exactly equal to Keras in C simulation.
 
 **A global average after the hex layers** now exports: the hex nodes have an `(H, W, C)` output shape,
 and `QGlobalAveragePooling2D` works after them (hls4ml 1.3.0 returns a `(1, C)` array for its output where
@@ -137,11 +135,11 @@ is what the quantization notebook does in six cells.
 * **EBOPs against measured resources.** The EBOPs are documented as a training signal, not as a prediction of
   LUT/DSP. A calibration over several modes (`Latency`/`Resource`, `Dataflow`, reuse and parallelization
   factors) was judged premature while the kernels are still moving. Worth doing once they are stable,
-  particularly if `BetaPID` is used to aim at a firmware size. Related: the EBOPs assume a fully parallel
-  layer, while the line-buffer kernel computes one pixel per iteration (the sum over all pixels overstates
-  the hardware of a layer that is time-multiplexed, and weighs layers of different resolution unequally).
-* **`parallelization_factor` for the EBOPs**, as in HGQ2's own convolutions. Dropped for now for the
-  reason above.
+  particularly if `BetaPID` is used to aim at a firmware size. Done for the reuse factor 1: with
+  `parallelization_factor=1` (one output position, what the line-buffer kernel computes per iteration) eight
+  layers synthesise to 0.54-0.76 LUT per EBOP (see `guides/quantization.md`). Open: reuse factors above 1.
+* **Different input quantizers on two branches.** Equal ones are merged for hls4ml; different ones (bit
+  widths trained apart) still have no `io_stream` export.
 
 ## Known limits and open questions
 
@@ -149,8 +147,8 @@ is what the quantization notebook does in six cells.
   types). It keeps a structural cost: BRAM (33, 51 and 78 for the narrow, mid and wide types, against 14, 19
   and 28 for the fused kernel), because of the stream between its two processes. Its reuse-factor > 1
   behaviour was not re-measured after the changes.
-* **3D layers** (0.7.1): exported as a depth stage (`nnet_hex_depth_stream.h`) in front of the 2D kernels,
-  `io_stream` only, experimental (see the README). Open: the one-row emission lag of the 2D kernels is not
+* **3D layers** (0.7.1, `io_parallel` since 0.7.3): exported as a depth stage (`nnet_hex_depth_stream.h`,
+  `nnet_hex_depth.h`) in front of the 2D kernels, experimental (see `guides/hls4ml.md`). Open: the one-row emission lag of the 2D kernels is not
   needed (about 7 % of the cycles and 12 % of the FF of a pooling, measured, not co-simulated), the FIFO
   hls4ml puts after the depth stage is large without `fifo_opt`, heterogeneous per-channel quantizers are
   untested in 3D, and `BatchNormalization` / `Concatenate` on a `(D, H, W, C)` tensor are refused because

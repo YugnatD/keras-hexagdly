@@ -36,71 +36,77 @@ N_WARMUP = 5
 N_REPS = 30
 
 
-def bench_keras_hexagdly(compiled=False):
+def _timed(call, x, wait):
+    """Median time in ms of one ``call(x)``, its result included.
+
+    On a GPU a call returns before its result exists, on every backend. ``wait(y)`` blocks until
+    ``y`` is computed; it follows each call, warm-up included, so that a call never pays for the
+    previous one.
+    """
+    for _ in range(N_WARMUP):
+        wait(call(x))
+    times = []
+    for _ in range(N_REPS):
+        t0 = time.perf_counter()
+        wait(call(x))
+        times.append(time.perf_counter() - t0)
+    return float(np.median(times)) * 1000
+
+
+def _wait_function(backend):
+    """What blocks until a tensor of this backend is computed."""
+    if backend == "jax":
+        import jax
+
+        return jax.block_until_ready
+    if backend == "torch":
+        import torch
+
+        return lambda y: torch.cuda.synchronize() if y.is_cuda else None
+    if backend == "tensorflow":
+        import tensorflow as tf
+
+        # On a CPU eager TensorFlow is synchronous, and sync_devices does nothing.
+        return lambda y: tf.test.experimental.sync_devices()
+    raise ValueError(f"no way to wait for a result of the {backend!r} backend")
+
+
+def bench_keras_hexagdly(compiled=False, device=None):
+    import contextlib
+
     import keras
 
     import keras_hexagdly as hgly
 
     backend = keras.backend.backend()
+    wait = _wait_function(backend)
+    if backend == "torch":
+        import torch
+
+        no_grad = torch.no_grad()  # as for the upstream layer: inference only
+    else:
+        no_grad = contextlib.nullcontext()
     results = []
-    for name, h, w, cin, cout, k, s in CASES:
-        layer = hgly.Conv2d(cout, kernel_size=k, strides=s, use_bias=True)
-        x = keras.ops.convert_to_tensor(np.random.randn(BATCH, h, w, cin).astype(np.float32))
-
-        call = layer
-        if compiled:
-            if backend == "tensorflow":
-                import tensorflow as tf
-
-                call = tf.function(layer, jit_compile=False)
-            elif backend == "jax":
-                import jax
-
-                call = jax.jit(layer)
-            elif backend == "torch":
-                import torch
-
-                call = torch.compile(layer)
-
-        for _ in range(N_WARMUP):
-            call(x)
-        if backend == "torch":
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-        elif backend == "tensorflow":
-            import tensorflow as tf
-            if tf.test.is_built_with_cuda():
-                tf.test.gpu_device_name()  # flush
-        t0 = time.perf_counter()
-        for _ in range(N_REPS):
-            call(x)
-        if backend == "torch":
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-        t1 = time.perf_counter()
-        results.append((name, (t1 - t0) / N_REPS * 1000))
-    return results
-
-
-def bench_keras_hexagdly_cpu():
-    import keras
-
-    import keras_hexagdly as hgly
-
-    results = []
-    with keras.device("cpu"):
+    with no_grad, keras.device(device) if device else contextlib.nullcontext():
         for name, h, w, cin, cout, k, s in CASES:
             layer = hgly.Conv2d(cout, kernel_size=k, strides=s, use_bias=True)
             x = keras.ops.convert_to_tensor(np.random.randn(BATCH, h, w, cin).astype(np.float32))
-            for _ in range(N_WARMUP):
-                layer(x)
-            t0 = time.perf_counter()
-            for _ in range(N_REPS):
-                layer(x)
-            t1 = time.perf_counter()
-            results.append((name, (t1 - t0) / N_REPS * 1000))
+            layer(x)  # builds the weights, outside any compilation
+
+            call = layer
+            if compiled:
+                if backend == "tensorflow":
+                    import tensorflow as tf
+
+                    # XLA, as model.fit and model.predict do by default for this layer
+                    call = tf.function(layer, jit_compile=True)
+                elif backend == "jax":
+                    import jax
+
+                    call = jax.jit(layer)
+                elif backend == "torch":
+                    call = torch.compile(layer)
+            results.append((name, _timed(call, x, wait)))
     return results
 
 
@@ -108,22 +114,13 @@ def bench_pytorch(device="cpu"):
     import hexagdly
     import torch
 
+    wait = _wait_function("torch")
     results = []
     with torch.no_grad():
         for name, h, w, cin, cout, k, s in CASES:
             layer = hexagdly.Conv2d(cin, cout, kernel_size=k, stride=s, bias=True).to(device)
             x = torch.from_numpy(np.random.randn(BATCH, cin, h, w).astype(np.float32)).to(device)
-            for _ in range(N_WARMUP):
-                layer(x)
-            if device != "cpu":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            for _ in range(N_REPS):
-                layer(x)
-            if device != "cpu":
-                torch.cuda.synchronize()
-            t1 = time.perf_counter()
-            results.append((name, (t1 - t0) / N_REPS * 1000))
+            results.append((name, _timed(layer, x, wait)))
     return results
 
 
@@ -135,7 +132,7 @@ if __name__ == "__main__":
     elif which == "pytorch_gpu":
         results = bench_pytorch(device="cuda")
     elif which == "torch_cpu":
-        results = bench_keras_hexagdly_cpu()
+        results = bench_keras_hexagdly(compiled=compiled, device="cpu")
     else:
         results = bench_keras_hexagdly(compiled=compiled)
     if compiled:

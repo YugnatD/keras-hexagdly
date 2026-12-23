@@ -105,7 +105,7 @@ def load_hex_conv2d_weights(layer, state_dict, prefix):
     if missing:
         raise KeyError(
             f"{layer.name}: missing {missing} in the state dict. Available keys "
-            f"available: {sorted(state_dict)[:12]}"
+            f"(the first 12): {sorted(state_dict)[:12]}"
         )
 
     for i in range(n_sub):
@@ -198,8 +198,8 @@ def _feature_order(tensor, name):
                 return first  # an element-wise merge of vectors in the same order
             warnings.warn(
                 f"{name}: its input goes through {type(producer).__name__} {producer.name!r}, "
-                "which merges flattened tensors in a way this loader does not follow; the Linear "
-                "weight is loaded as it is. Check with verify_against.",
+                "which merges flattened tensors in a way this loader does not follow; its weights "
+                "are loaded in the order of PyTorch. Check with verify_against.",
                 stacklevel=5,
             )
             return None
@@ -219,8 +219,8 @@ def _feature_order(tensor, name):
                 warnings.warn(
                     f"{name}: its input comes from {type(producer).__name__} "
                     f"{producer.name!r}, which turns a {shape} tensor into a vector in an order "
-                    "this loader does not know; the Linear weight is loaded as it is. Check with "
-                    "verify_against.",
+                    "this loader does not know; its weights are loaded in the order of PyTorch. "
+                    "Check with verify_against.",
                     stacklevel=5,
                 )
             return None
@@ -231,20 +231,22 @@ def _feature_order(tensor, name):
 
 
 def _dense_feature_order(layer):
-    """The permutation `_feature_order` finds for the input of `layer` (a Dense), or None."""
+    """The permutation `_feature_order` finds for the input of `layer`, or None.
+
+    `layer` is a Dense, or a BatchNormalization of vectors."""
     try:
         tensor = layer.input
     except Exception:  # not in a functional graph (a subclassed model), or several inputs
-        # Nothing tells what feeds this Dense. After a Flatten of a tensor with channels its
-        # weight needs the reordering below, and it used to be loaded without it and without a
+        # Nothing tells what feeds this layer. After a Flatten of a tensor with channels its
+        # weights need the reordering below, and they used to be loaded without it and without a
         # word: say so.
         warnings.warn(
-            f"{layer.name}: this Dense is not part of a functional graph, so the loader cannot "
-            "tell whether it reads a flattened (H, W, C) tensor. Its weight is only transposed; "
-            "if it does read one, the model is wrong (PyTorch flattens (C, H, W)). Build the "
-            "model with the functional API or keras.Sequential, or pass "
-            "flatten_order='channels_last' if the PyTorch model flattens channels-last. Check "
-            "with verify_against.",
+            f"{layer.name}: this {type(layer).__name__} is not part of a functional graph, so the "
+            "loader cannot tell whether it reads a flattened (H, W, C) tensor. The order of its "
+            "input features is taken as the same on both sides; if it does read one, the model is "
+            "wrong (PyTorch flattens (C, H, W)). Build the model with the functional API or "
+            "keras.Sequential, or pass flatten_order='channels_last' if the PyTorch model "
+            "flattens channels-last. Check with verify_against.",
             stacklevel=4,
         )
         return None
@@ -311,7 +313,84 @@ def _load_conv2d(layer, state_dict, prefix):
     layer.set_weights(weights)
 
 
-def load_torch_state_dict(model, state_dict, mapping, flatten_order="channels_first"):
+def _load_batch_norm(layer, state_dict, prefix, flatten_order="channels_first"):
+    """PyTorch BatchNorm1d/2d/3d -> Keras BatchNormalization over its last axis.
+
+    weight -> gamma, bias -> beta, running_mean -> moving_mean, running_var -> moving_variance: all
+    vectors, one value per channel. On a flattened tensor the channels are the features, which are
+    reordered as in `_load_dense`.
+    """
+    rank = layer.input_spec.ndim  # set by build
+    if layer.axis not in (-1, rank - 1):
+        raise ValueError(
+            f"{layer.name}: normalizes axis {layer.axis} of its input, and the channels of a "
+            "PyTorch BatchNorm are the last axis on the Keras side: build it with axis=-1."
+        )
+    values = {}
+    for name, attribute, used in (
+        ("weight", "gamma", layer.scale),
+        ("bias", "beta", layer.center),
+        ("running_mean", "moving_mean", True),
+        ("running_var", "moving_variance", True),
+    ):
+        key = _key(prefix, name)
+        present = key in state_dict and state_dict[key] is not None
+        if used and not present:
+            raise KeyError(
+                f"{layer.name}: expects {key}, absent from the state dict. The PyTorch layer has "
+                "no weight and bias with affine=False (Keras: scale=False, center=False), and no "
+                "running statistics with track_running_stats=False, which Keras cannot reproduce."
+            )
+        if present and not used:
+            flag = "scale" if attribute == "gamma" else "center"
+            raise ValueError(
+                f"{layer.name}: built with {flag}=False but the state dict carries {key}; it "
+                "would be silently dropped"
+            )
+        if used:
+            values[attribute] = to_numpy(state_dict[key])
+
+    variables = {attribute: getattr(layer, attribute) for attribute in values}
+    for attribute, value in values.items():
+        if value.shape != tuple(variables[attribute].shape):
+            raise ValueError(
+                f"{layer.name}: {attribute} has shape {tuple(variables[attribute].shape)} but the "
+                f"PyTorch layer has {value.shape} values. The two models are not the same "
+                "architecture."
+            )
+    if rank == 2 and flatten_order == "channels_first":
+        order = _dense_feature_order(layer)
+        if order is not None:
+            values = {attribute: value[order] for attribute, value in values.items()}
+    if abs(float(layer.epsilon) - 1e-5) > 1e-9:
+        warnings.warn(
+            f"{layer.name}: epsilon is {layer.epsilon:g}. A state dict does not hold the eps of "
+            "the PyTorch layer, whose default is 1e-05 (Keras: 0.001): build the Keras layer with "
+            "the same value, or the outputs differ where the variance is small.",
+            stacklevel=3,
+        )
+    for attribute, value in values.items():
+        variables[attribute].assign(value)
+
+
+def _loader_for(layer):
+    """The function (layer, state_dict, prefix, flatten_order) that loads `layer`, or None."""
+    import keras
+
+    import keras_hexagdly as hgly
+
+    if isinstance(layer, hgly.Conv2d):
+        return lambda l, state, prefix, order: load_hex_conv2d_weights(l, state, prefix)
+    if isinstance(layer, keras.layers.Dense):
+        return _load_dense
+    if isinstance(layer, keras.layers.BatchNormalization):
+        return _load_batch_norm
+    if isinstance(layer, keras.layers.Conv2D):
+        return lambda l, state, prefix, order: _load_conv2d(l, state, prefix)
+    return None
+
+
+def load_torch_state_dict(model, state_dict, mapping, flatten_order="channels_first", ignore=()):
     """Copy PyTorch weights into `model`, layer by layer.
 
     Args:
@@ -329,40 +408,49 @@ def load_torch_state_dict(model, state_dict, mapping, flatten_order="channels_fi
                     or a Reshape to a vector) is reordered to Keras' (..., C) order.
                     "channels_last": it permuted to (N, ..., C) itself before
                     flattening; the weight is only transposed.
+        ignore:     names of the Keras layers this call leaves alone, for the types it
+                    does not handle: load their weights yourself, before or after.
 
-    Handles keras_hexagdly.Conv2d, keras.layers.Conv2D and keras.layers.Dense.
-    Any other layer type raises rather than being skipped, so a layer that
-    silently keeps its random initialisation is impossible.
+    Handles keras_hexagdly.Conv2d, keras.layers.Conv2D, keras.layers.Dense and
+    keras.layers.BatchNormalization (whose epsilon must be the eps of the PyTorch
+    layer: a state dict does not hold it). Any other layer with weights must be in
+    `ignore`, or it raises rather than being skipped, so a layer that silently
+    keeps its random initialisation is impossible. This is checked first: a
+    model refused for it is left unchanged.
 
     Always follow this with `verify_against` -- a transposed weight loads
     without complaint and only shows up as degraded accuracy.
     """
-    import keras
-
-    import keras_hexagdly as hgly
-
     if flatten_order not in ("channels_first", "channels_last"):
         raise ValueError("flatten_order must be 'channels_first' or 'channels_last'.")
-    for keras_name, prefix in mapping.items():
-        layer = model.get_layer(keras_name)  # raises if absent
-        if isinstance(layer, hgly.Conv2d):
-            load_hex_conv2d_weights(layer, state_dict, prefix)
-        elif isinstance(layer, keras.layers.Dense):
-            _load_dense(layer, state_dict, prefix, flatten_order)
-        elif isinstance(layer, keras.layers.Conv2D):
-            _load_conv2d(layer, state_dict, prefix)
-        else:
-            raise NotImplementedError(
-                f"{keras_name}: no loader for {type(layer).__name__}. Set its "
-                "weights directly rather than leaving it at its initialisation."
-            )
+    if isinstance(ignore, str):
+        ignore = (ignore,)
+    for name in ignore:
+        model.get_layer(name)  # raises if absent: a misspelled name would hide nothing
+        if name in mapping:
+            raise ValueError(f"{name!r} is both in `mapping` and in `ignore`.")
 
-    unmapped = [l.name for l in model.layers if l.weights and l.name not in mapping]
+    loaders = {}
+    for keras_name in mapping:
+        layer = model.get_layer(keras_name)  # raises if absent
+        loaders[keras_name] = _loader_for(layer)
+        if loaders[keras_name] is None:
+            raise NotImplementedError(
+                f"{keras_name}: no loader for {type(layer).__name__}. Set its weights directly, "
+                "take it out of `mapping` and name it in `ignore`."
+            )
+    unmapped = [
+        l.name for l in model.layers if l.weights and l.name not in mapping and l.name not in ignore
+    ]
     if unmapped:
         raise ValueError(
             f"these layers carry weights but are not in `mapping`, so they would "
-            f"keep their random initialisation: {unmapped}"
+            f"keep their random initialisation: {unmapped}. Name in `ignore` those whose "
+            "weights you set yourself."
         )
+
+    for keras_name, prefix in mapping.items():
+        loaders[keras_name](model.get_layer(keras_name), state_dict, prefix, flatten_order)
     return model
 
 
@@ -372,6 +460,10 @@ def verify_against(keras_model, torch_model, x_nchw, atol=1e-4):
     Not optional in practice: a wrong transpose produces a model that runs and
     returns plausible numbers. `torch_model` is called as-is, so this is the one
     place torch enters -- through the caller's object, never through an import.
+
+    The outputs must have the same shape, axes of length one aside (a PyTorch model
+    that squeezes its last axis agrees with a Keras `Dense(1)`), and be finite: a NaN
+    is a disagreement, in one model or in both.
     """
     to_last = lambda a: (0,) + tuple(range(2, a.ndim)) + (1,)  # noqa: E731
 
@@ -393,6 +485,21 @@ def verify_against(keras_model, torch_model, x_nchw, atol=1e-4):
     # Flatten or Dense) have no channel axis to move.
     if y_torch.ndim > 2:
         y_torch = np.transpose(y_torch, to_last(y_torch))
+
+    def shape(y):  # the batch axis, then the others without those of length one
+        return y.shape[:1] + tuple(size for size in y.shape[1:] if size != 1)
+
+    if shape(y_torch) != shape(y_keras):
+        raise AssertionError(
+            f"PyTorch and Keras outputs have different shapes: {y_torch.shape} (channels last) "
+            f"and {y_keras.shape}."
+        )
+    for name, y in (("PyTorch", y_torch), ("Keras", y_keras)):
+        if not np.all(np.isfinite(y)):
+            raise AssertionError(
+                f"The {name} model returns {int(np.sum(~np.isfinite(y)))} NaN or infinite "
+                f"value(s) out of {y.size}: the two models cannot be compared on this input."
+            )
     err = float(np.max(np.abs(y_torch.reshape(-1) - y_keras.reshape(-1))))
     if err > atol:
         raise AssertionError(

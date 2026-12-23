@@ -612,6 +612,27 @@ class HexBase:
             shape.append((depth - self.depth_size) // self.depth_stride + 1)
         return (*shape, out_rows, out_cols, channels or input_shape[-1])
 
+    def _hex_convolution(self, input):
+        """The convolution of a call, by the operations below or their equivalent on torch.
+
+        Keras runs torch eagerly, where the many small operations of the sub-kernel decomposition
+        cost far more than their arithmetic: see _torch_conv. A layer whose ``process`` or
+        ``combine`` was replaced (the probes of build_neighbor_table) always takes the operations
+        below, and so does a kernel without neighbours at stride 1, already a single convolution.
+        """
+        if (
+            keras.backend.backend() == "torch"
+            and type(self.process) is _ConvProcess
+            and self.combine is keras.ops.add
+            and (self.hexbase_size > 0 or self.hexbase_stride > 1)
+        ):
+            from keras_hexagdly._torch_conv import dense_hex_conv
+
+            return dense_hex_conv(self, input)
+        if self.hexbase_stride == 1:
+            return self.operation_with_single_hexbase_stride(input)
+        return self.operation_with_arbitrary_stride(input)
+
     # --- general operation with arbitrary stride (verbatim orchestration) ------
     def operation_with_arbitrary_stride(self, input):
         input = self._stabilize_3d_shape(input)
@@ -1168,7 +1189,7 @@ def weight_maps_2d(n, mode="ring"):
     number of distinct shared weights that mode produces for this kernel size.
 
     mode="ring": any kernel size (derived empirically, cached).
-    mode="diag"/"sym": kernel_size 1 or 2 only (hand-verified tables, ported
+    mode="diag"/"sym": kernel_size 0 to 2 only (hand-verified tables, ported
     from pytorch-hexagdly, which does not define them beyond n=2 either).
     """
     if mode not in SHARE_NEIGHBORS_MODES:
@@ -1186,12 +1207,12 @@ def weight_maps_2d(n, mode="ring"):
 
 def _weight_maps_2d_uncached(n, mode):
 
-    if mode == "ring":
+    if mode == "ring" or n == 0:  # a single cell: there is nothing to share, in any mode
         result = _ring_maps_2d_uncached(n)
     else:
         if (mode, n) not in _DIAG_SYM_MAPS:
             raise NotImplementedError(
-                f"share_neighbors={mode!r} is only implemented for kernel_size 1 and 2, "
+                f"share_neighbors={mode!r} is only implemented for kernel_size 0, 1 and 2, "
                 f"got kernel_size={n}."
             )
         maps, num = _DIAG_SYM_MAPS[(mode, n)]
@@ -1375,11 +1396,7 @@ class Conv2d(HexBase, keras.layers.Layer):
 
     def call(self, input):
         self._materialize_kernels()
-        if self.hexbase_stride == 1:
-            out = self.operation_with_single_hexbase_stride(input)
-        else:
-            out = self.operation_with_arbitrary_stride(input)
-        return self.activation(out)
+        return self.activation(self._hex_convolution(input))
 
     def get_config(self):
         # NOTE: no 'in_channels' key -- it's not a constructor argument (always
@@ -1566,11 +1583,7 @@ class Conv3d(HexBase, keras.layers.Layer):
             top = pad
             bot = self.depth_size - 1 - pad  # handles even kernels too
             input = keras.ops.pad(input, [[0, 0], [top, bot], [0, 0], [0, 0], [0, 0]])
-        if self.hexbase_stride == 1:
-            out = self.operation_with_single_hexbase_stride(input)
-        else:
-            out = self.operation_with_arbitrary_stride(input)
-        return self.activation(out)
+        return self.activation(self._hex_convolution(input))
 
     def get_config(self):
         # NOTE: no 'in_channels' key -- see the matching note in Conv2d.get_config.
@@ -1589,6 +1602,21 @@ class Conv3d(HexBase, keras.layers.Layer):
             }
         )
         return config
+
+
+def _with_layer_trainable(from_config, config):
+    """The layer ``from_config`` builds, frozen if the one the config comes from was.
+
+    The ``trainable`` of the ``*_CustomKernel`` layers says whether their kernels are weights to
+    train, which is fixed when they are created. ``layer.trainable = False`` is the usual Keras
+    switch on top of it, and can be undone. The config used to hold one value for both: a layer
+    frozen, saved and loaded had kernels that could no longer be trained."""
+    config = dict(config)
+    trainable = config.pop("layer_trainable", True)
+    layer = from_config(config)
+    if not trainable:
+        layer.trainable = False
+    return layer
 
 
 @keras.saving.register_keras_serializable(package="hexagdly_tf")
@@ -1695,9 +1723,7 @@ class Conv2d_CustomKernel(HexBase, keras.layers.Layer):
         )
 
     def call(self, input):
-        if self.hexbase_stride == 1:
-            return self.operation_with_single_hexbase_stride(input)
-        return self.operation_with_arbitrary_stride(input)
+        return self._hex_convolution(input)
 
     def get_config(self):
         config = super().get_config()
@@ -1706,13 +1732,19 @@ class Conv2d_CustomKernel(HexBase, keras.layers.Layer):
                 "sub_kernels": [sk.tolist() for sk in self._sub_kernels_init],
                 "strides": self.hexbase_stride,
                 "bias": None if self._bias_init is None else self._bias_init.tolist(),
-                # the kernels train when the argument said so and the layer itself is trainable:
-                # the Keras flag alone (layer.trainable = False) used to be lost on a round trip
-                "trainable": bool(self._trainable_kernels and self.trainable),
+                # the constructor argument; the Keras flag of the layer goes apart (see
+                # _with_layer_trainable), so that a frozen layer can be thawed after a round trip
+                "trainable": bool(self._trainable_kernels),
                 "debug": self._debug,
             }
         )
+        if not self.trainable:
+            config["layer_trainable"] = False
         return config
+
+    @classmethod
+    def from_config(cls, config):
+        return _with_layer_trainable(super().from_config, config)
 
 
 @keras.saving.register_keras_serializable(package="hexagdly_tf")
@@ -1827,9 +1859,7 @@ class Conv3d_CustomKernel(HexBase, keras.layers.Layer):
         )
 
     def call(self, input):
-        if self.hexbase_stride == 1:
-            return self.operation_with_single_hexbase_stride(input)
-        return self.operation_with_arbitrary_stride(input)
+        return self._hex_convolution(input)
 
     def get_config(self):
         config = super().get_config()
@@ -1838,13 +1868,19 @@ class Conv3d_CustomKernel(HexBase, keras.layers.Layer):
                 "sub_kernels": [sk.tolist() for sk in self._sub_kernels_init],
                 "strides": self._stride_init,
                 "bias": None if self._bias_init is None else self._bias_init.tolist(),
-                # the kernels train when the argument said so and the layer itself is trainable:
-                # the Keras flag alone (layer.trainable = False) used to be lost on a round trip
-                "trainable": bool(self._trainable_kernels and self.trainable),
+                # the constructor argument; the Keras flag of the layer goes apart (see
+                # _with_layer_trainable), so that a frozen layer can be thawed after a round trip
+                "trainable": bool(self._trainable_kernels),
                 "debug": self._debug,
             }
         )
+        if not self.trainable:
+            config["layer_trainable"] = False
         return config
+
+    @classmethod
+    def from_config(cls, config):
+        return _with_layer_trainable(super().from_config, config)
 
 
 @keras.saving.register_keras_serializable(package="hexagdly_tf")

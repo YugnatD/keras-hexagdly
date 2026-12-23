@@ -32,14 +32,11 @@ kernel runs over the output frames one after the other. Everything the 2D kernel
 supports therefore holds in 3D: any hex stride, depth stride and depth padding,
 weight sharing, ``Strategy``, ``ReuseFactor``, ``Dataflow``.
 
-The rest does not silently misbehave, it refuses:
-
-* ``check_hls_config`` raises NotImplementedError on io_parallel, which
-  registerises every intermediate tensor -- Vitis' clang frontend segfaults
-  elaborating that many registers at realistic layer sizes. It accepts
-  ``allow_unvalidated=True`` to proceed anyway; nothing about the numerics or
-  the resource usage of that path is guaranteed.
-* The 3D layers have no io_parallel kernel at all: the conversion raises.
+io_parallel has its own kernels for the same layers, 2D and 3D, checked the same
+way on small networks. Every tensor is held in registers there, so it is for
+small grids: ``check_hls_config`` warns above _MAX_PARALLEL_VALUES values in a
+tensor. ``ParallelizationFactor`` output pixels are computed per iteration and
+``ReuseFactor`` cycles are spent on each iteration, as for hls4ml's own Conv2D.
 
 What it does
 ------------
@@ -60,9 +57,8 @@ Two strategies are available via the ``strategy`` argument to
     kernel slides a register window over shift-register line buffers, so only
     2*kernel_size + 1 image rows are ever resident instead of the whole frame
     plus the K× gathered tensor -- which is what makes FF/LUT tractable at full
-    camera size.  In io_parallel a line buffer buys nothing (the gather im2col is
-    already frame-buffered), so the handler warns and falls back to a
-    frame-buffered fused kernel.
+    camera size.  In io_parallel the whole frame is in registers anyway, and
+    another kernel reads the neighbors directly from it.
 
     Conv/pool support any hex stride: output pixel (oh, ow) maps to input base
     (stride*oh, stride*ow) with constant per-parity tap offsets.  A 3D layer keeps
@@ -94,6 +90,9 @@ Border behavior
 Invalid neighbor slots (-1 in the table) contribute 0.0, matching hexagdly's
 zero-padding at the grid border.
 """
+
+import math
+import re
 
 import keras
 import numpy as np
@@ -635,8 +634,8 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
                     per hex layer, keeping the (H, W, C) grid; in io_stream it
                     slides a register window over shift-register line buffers,
                     so only 2*kernel_size+1 image rows are ever resident. In
-                    io_parallel it falls back to a frame-buffered gather+MAC of
-                    equivalent cost. Covers Conv2d, Conv3d, MaxPool2d and
+                    io_parallel the neighbors are read from the whole frame,
+                    held in registers. Covers Conv2d, Conv3d, MaxPool2d and
                     MaxPool3d.
                   - "folded": one EinsumDense with the full
                     (N_in,Cin,N_out,Cout) kernel. This is the most direct
@@ -665,6 +664,7 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
         NotImplementedError: with strategy="folded", for MaxPool3d layers or a Conv3d
                              with depth_stride > 1.
         NotImplementedError: for AvgPool2d layers.
+        ValueError:          for a raw operation (``a + b``, ``keras.ops.*``) between the layers.
 
     A Conv2d/Conv3d ``activation`` is kept: it is re-applied as a separate
     ``keras.layers.Activation`` after the layer's replacement.
@@ -707,6 +707,21 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
         raise ValueError(f"Unknown strategy {strategy!r}. Choose from: {_STRATEGIES}.")
 
     replacements = _REPLACEMENTS_LINEBUFFER if strategy == "linebuffer" else _REPLACEMENTS_FOLDED
+
+    # A `+` between two tensors or a keras.ops function is in the graph but is not a layer: it has
+    # no place in model.layers, which is what this function walks (and what hls4ml converts).
+    raw_ops = [
+        type(op).__name__
+        for op in getattr(model, "operations", [])
+        if not isinstance(op, keras.layers.Layer)
+    ]
+    if raw_ops:
+        raise ValueError(
+            f"{model.name!r} has operations that are not layers between its layers: {raw_ops}. "
+            "patch_model_for_hls only exports layers: write them as layers, for example "
+            "keras.layers.Add()([a, b]) for a + b, keras.layers.Activation('relu')(x) for "
+            "keras.ops.relu(x), keras.layers.GlobalAveragePooling2D()(x) for a mean over the grid."
+        )
 
     # Map from original tensor id -> replacement tensor.
     tensor_map = {id(t): t for t in model.inputs}
@@ -782,6 +797,14 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
 # layer, MAC_BLOCK 512 costs 0 BRAM while 1216 costs 6080 (295% of a Virtex-7).
 # See the sweep table in nnet_hex_conv_linebuffer_stream.h.
 _MAX_MAC_BLOCK = 512
+
+# Values in a tensor above which check_hls_config advises against io_parallel. A layer from 4 to 8
+# channels on a 19x14 grid (2128 values) took about 15 minutes of C synthesis and 131,000 LUT after
+# logic synthesis, nearly all of them to select the neighbors; one of 16 channels (4256 values) had
+# not finished by then, nor had hls4ml's Conv2D.
+_MAX_PARALLEL_VALUES = 2048
+
+_HEX_HLS_LAYERS = ("HexConvLineBuffer", "HexPoolLineBuffer", "HexDepthStack", "HexDepthPool")
 
 
 def _hex_mac_shape(layer):
@@ -964,46 +987,166 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
     return config
 
 
+def _parse_fixed(precision):
+    """``(integer, fraction)`` bits of an ``ap_fixed<W,I>`` or ``fixed<W,I>`` type, else None."""
+    match = re.match(r"\s*(?:ap_)?u?fixed<\s*(\d+)\s*,\s*(-?\d+)", str(precision))
+    return (int(match[2]), int(match[1]) - int(match[2])) if match else None
+
+
+def _graph_nodes(model):
+    """``(layer, input tensors, output tensors)`` of the nodes of ``model``, inputs first.
+
+    Read from the outputs back: ``patch_model_for_hls`` applies the layers it keeps a second time,
+    and ``layer.input`` is then their input in the original model.
+    """
+    ordered, seen = [], set()
+    pending = [(tensor, False) for tensor in reversed(model.outputs)]
+    while pending:
+        tensor, inputs_done = pending.pop()
+        operation, index, _ = tensor._keras_history
+        node = operation._inbound_nodes[index]
+        if inputs_done:
+            ordered.append((operation, list(node.input_tensors), list(node.output_tensors)))
+        elif id(node) not in seen:
+            seen.add(id(node))
+            pending.append((tensor, True))
+            pending.extend((source, False) for source in node.input_tensors)
+    return ordered
+
+
+def _accumulating_results(config, model):
+    """The layers whose ``auto`` result types add up: ``[(layer name, width), ...]``, or [].
+
+    A convolution or a ``Dense`` left to ``auto`` gives the width of its accumulator, which holds
+    that of its input: the next one starts from there. This follows the types that hls4ml infers
+    (its ``infer_precision_types`` pass, and ``_infer_conv_precision`` of ``hls4ml_handler`` for
+    the hex layers) without converting the model. A layer that is not known here is taken to give
+    the model default, as hls4ml does for most of them: nothing adds up beyond it.
+    """
+    model_cfg = config.get("Model") or {}
+    model_types = model_cfg.get("Precision")
+    if not isinstance(model_types, dict):
+        model_types = {"default": model_types}
+    default = _parse_fixed(model_types.get("default"))
+    if default is None or model_types.get("maximum") is not None:
+        return []  # no type to start from, or widths that are already limited
+    if any(_is_hgq(layer) for layer in _all_layers(model)):
+        return []  # the bit-exact flow computes the types from the quantizers
+
+    def sections(name, ir_class):
+        found = (
+            (config.get("LayerName") or {}).get(name),
+            (config.get("LayerType") or {}).get(ir_class),
+        )
+        return [section for section in found if section]
+
+    def option(name, ir_class, key):
+        values = [section.get(key) for section in [*sections(name, ir_class), model_cfg]]
+        return next((value for value in values if value is not None), None)
+
+    def chosen(name, ir_class, var):
+        """The type set for ``var``, None if it is ``auto`` (hls4ml's order of lookup)."""
+        levels = [section.get("Precision") for section in sections(name, ir_class)]
+        for level in [*levels, model_types]:
+            value = level.get(var, level.get("default")) if isinstance(level, dict) else level
+            if value is not None:
+                return None if str(value).lower() == "auto" else _parse_fixed(value) or default
+        return default
+
+    def hex_result(layer, ir_class, source):
+        """The accumulator type of a hex convolution, see ``_accum_type_str``."""
+        accum = option(layer.name, ir_class, "AccumPrecision")
+        levels = [section.get("Precision") for section in sections(layer.name, ir_class)]
+        for level in [*levels, model_types]:
+            if not accum and isinstance(level, dict) and str(level.get("accum", "auto")) != "auto":
+                accum = level["accum"]
+        if accum:
+            return _parse_fixed(accum) or default
+        weight = chosen(layer.name, ir_class, "mac_weights") or default
+        bias = chosen(layer.name, ir_class, "mac_bias") or default
+        terms = int(layer.neighbor_idx.shape[1]) * int(layer.mac_weights.shape[1])
+        integer = max(weight[0] + source[0] + math.ceil(math.log2(terms)), bias[0])
+        exact = option(layer.name, ir_class, "ExactAccumulator")
+        if str(exact).strip().lower() in ("true", "1", "yes", "on"):
+            return integer + 1, max(weight[1] + source[1], bias[1])
+        return integer, max(weight[1], source[1])
+
+    def native_result(layer, ir_class, source):
+        """hls4ml's own ``Dense``, ``Conv`` and batch normalization: every bit is kept."""
+        normalizes = isinstance(layer, keras.layers.BatchNormalization)
+        weight = chosen(layer.name, ir_class, "scale" if normalizes else "weight") or default
+        bias = chosen(layer.name, ir_class, "bias") or default
+        terms = 1 if normalizes else math.prod(int(n) for n in layer.kernel.shape[:-1])
+        integer = max(weight[0] + source[0] + math.ceil(math.log2(terms)), bias[0]) + 1
+        return integer, max(weight[1] + source[1], bias[1])
+
+    # layers that move or select values: their result has the type of their input
+    passing = (keras.layers.Flatten, keras.layers.Reshape, keras.layers.Permute)
+    pooling = (keras.layers.MaxPooling1D, keras.layers.MaxPooling2D)
+    hex_passing = ("HexPoolLineBuffer", "HexPoolLineBuffer3D", "HexDepthStack", "HexDepthPool")
+    native = (
+        keras.layers.Dense,
+        keras.layers.Conv1D,
+        keras.layers.Conv2D,
+        keras.layers.BatchNormalization,
+    )
+
+    known = {}  # id of a tensor -> its type, the (layer, width) it was built from, after a hex conv
+    adding_up = {}
+    for layer, inputs, outputs in _graph_nodes(model):
+        source, chain, after_hex = (
+            known.get(id(inputs[0]), (default, (), False)) if inputs else (default, (), False)
+        )
+        kind = type(layer).__name__
+        is_hex = kind == "HexConvLineBuffer"
+        ir_class = "H" + kind if kind.startswith("Hex") else kind
+        types = chosen(layer.name, ir_class, "result")
+        state = (types or default, (), False)
+        if types is None and isinstance(layer, keras.layers.Dropout):  # hls4ml removes it
+            state = (source, chain, after_hex)
+        elif is_hex or isinstance(layer, native):
+            if types is None:
+                types = (hex_result if is_hex else native_result)(layer, ir_class, source)
+                steps = (*chain, (layer.name, sum(types)))
+                # a batch normalization widens too, but has one multiplier per channel only
+                matters = not isinstance(layer, keras.layers.BatchNormalization)
+                if matters and chain and sum(source) > sum(default):
+                    adding_up.update(steps)
+                state = (types, steps, is_hex)
+            else:
+                state = (types, (), is_hex)
+            activation = getattr(layer, "activation", None)
+            if activation not in (None, keras.activations.linear):  # a node of its own in hls4ml
+                name = f"{layer.name}_{getattr(activation, '__name__', '')}"
+                state = (chosen(name, "Activation", "result") or default, (), False)
+        elif types is None and (isinstance(layer, passing + pooling) or kind in hex_passing):
+            state = (source, chain, False)
+        elif types is None and after_hex and isinstance(layer, keras.layers.Activation):
+            if layer.activation in (keras.activations.relu, keras.activations.linear):
+                state = (source, chain, False)
+        for tensor in outputs:
+            known[id(tensor)] = state
+    return list(adding_up.items())
+
+
 def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False):
     """Check an hls4ml config against what these kernels actually support.
 
-    Raises for the unsupported io_type; warns about settings that synthesise
-    badly. Returns the list of warning strings (also issued via
-    `warnings.warn`), so a caller can assert on it in tests.
+    Warns about settings that synthesise badly, among them result types left to
+    ``auto`` whose widths add up from one layer to the next (models without HGQ2
+    quantizers), and grids too large for io_parallel. Returns the list of warning
+    strings (also issued via `warnings.warn`), so a caller can assert on it in tests.
 
     Args:
-        io_type: pass the same value you will give
-                 `convert_from_keras_model`. Only "io_stream" is a validated
-                 path -- see below.
-        allow_unvalidated: proceed on io_parallel anyway.
-
-    io_parallel is refused by default: it registerises every intermediate
-    tensor, and Vitis' clang frontend segfaults elaborating that many registers
-    at realistic layer sizes (documented in docs/pytorch/build_hls4ml_project.py).
-    It works on toy models, which is why the test suite still exercises it, but
-    it is not something to build on.
+        io_type: pass the same value you will give `convert_from_keras_model`.
+        allow_unvalidated: no longer needed and ignored. io_parallel used to be
+                 refused without it.
     """
     import warnings
 
-    if io_type != "io_stream" and not allow_unvalidated:
-        raise NotImplementedError(
-            f"io_type={io_type!r} is not a validated export path for these "
-            "kernels. io_parallel registerises every intermediate tensor and "
-            "Vitis' clang frontend segfaults on realistic sizes; only io_stream "
-            "is covered by C-simulation and RTL cosimulation. Pass "
-            "allow_unvalidated=True to proceed anyway."
-        )
-
-    volumetric = [
-        layer.name
-        for layer in model.layers
-        if type(layer).__name__ in ("HexDepthStack", "HexDepthPool")
-    ]
-    if io_type != "io_stream" and volumetric:
-        raise NotImplementedError(
-            f"io_type={io_type!r}: the 3D hexagonal layers ({volumetric}) have an io_stream "
-            "kernel only; the conversion would raise."
-        )
+    if io_type not in ("io_stream", "io_parallel"):
+        raise ValueError(f"io_type must be 'io_stream' or 'io_parallel', got {io_type!r}.")
+    parallel = io_type == "io_parallel"
 
     issues = []
     model_cfg = config.get("Model", {})
@@ -1033,8 +1176,25 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
                 return section[key]
         return default
 
+    if parallel:
+        sizes = {
+            layer.name: max(math.prod(t.shape[1:]) for t in (layer.input, layer.output))
+            for layer in model.layers
+            if type(layer).__name__ in _HEX_HLS_LAYERS
+        }
+        large = {name: size for name, size in sizes.items() if size > _MAX_PARALLEL_VALUES}
+        if large:
+            issues.append(
+                "io_parallel holds every tensor in registers, and these layers read or write "
+                f"more than {_MAX_PARALLEL_VALUES} values: "
+                + ", ".join(f"{name} {size}" for name, size in large.items())
+                + ". The C synthesis takes very long or fails, and the logic that selects the "
+                "neighbors grows with the grid: use io_type='io_stream'."
+            )
+
     for layer in model.layers:
-        if _hex_mac_shape(layer) is None:
+        # what follows is about the io_stream kernels
+        if parallel or _hex_mac_shape(layer) is None:
             continue
         strat = str(option(layer, "Strategy", "Latency")).lower()
         rf = int(option(layer, "ReuseFactor", 1))
@@ -1071,6 +1231,17 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
                 f"(> {_MAX_MAC_BLOCK}); the weight ROM is likely to be duplicated "
                 f"into BRAM. Use ReuseFactor>={recommended_reuse_factor(layer)}."
             )
+    widths = _accumulating_results(config, model)
+    if widths:
+        issues.append(
+            "the result types left to 'auto' add up from one layer to the next: "
+            + ", ".join(f"{name} {width} bits" for name, width in widths)
+            + ". Each layer multiplies the whole width of the one before: a design that reached 91 "
+            "bits took 368,000 LUT, against 54,000 with its results at 24 bits. Choose the width "
+            "of these layers with config['LayerName'][name]['Precision']['result'], or limit all "
+            "of them with config['Model']['Precision'] = {'default': ..., 'maximum': ...}; the "
+            "integer bits must still hold the values, which wrap around otherwise."
+        )
     for msg in issues:
         warnings.warn("check_hls_config: " + msg, stacklevel=2)
     return issues

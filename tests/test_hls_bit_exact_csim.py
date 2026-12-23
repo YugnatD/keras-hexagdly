@@ -14,7 +14,7 @@ import pytest
 hls4ml = pytest.importorskip("hls4ml")
 keras = pytest.importorskip("keras")
 pytest.importorskip("hgq")
-from hgq.layers import QDense, QGlobalAveragePooling2D  # noqa: E402
+from hgq.layers import QConv2D, QDense, QGlobalAveragePooling2D  # noqa: E402
 from hgq.quantizer import QuantizerConfig  # noqa: E402
 
 import keras_hexagdly as hgly  # noqa: E402
@@ -352,3 +352,54 @@ def test_quantized_3d_layers_and_an_hgq2_dense_head_export_together(tmp_path, tw
     model = keras.Model(inp, head()(keras.layers.Flatten(name="flat")(x)))
     simulated, reference = converted_equals_keras(tmp_path, model, tweak)
     np.testing.assert_array_equal(simulated, reference)
+
+
+def two_branches(conv, same=True):
+    """Two heads that each quantize the tensor they share, as the EBOPs of both need."""
+    inp = keras.Input((H, W, 2))
+    x = keras.layers.Activation("relu")(conv(3, "stem", act(2, 4))(inp))
+    left = conv(2, "left", act(3, 4, 0))(x)
+    right = conv(1, "right", act(3, 4 if same else 3, 0))(x)
+    return keras.Model(inp, [left, right])
+
+
+def hex_conv(filters, name, iq):
+    return hgly.QConv2d(
+        filters, kernel_size=1, name=name, kq_conf=weights(), iq_conf=iq, oq_conf=act(4, 4)
+    )
+
+
+def hgq_conv(filters, name, iq):
+    return QConv2D(
+        filters, 3, padding="same", name=name, kq_conf=weights(), iq_conf=iq, oq_conf=act(4, 4)
+    )
+
+
+def convert_two_branches(tmp_path, model):
+    frozen, _ = hgly.freeze(model)
+    register_hex_gather_layers("Vitis")
+    patched = patch_model_for_hls(frozen)
+    config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Vitis")
+    return hls4ml.converters.convert_from_keras_model(
+        patched, hls_config=config, io_type="io_stream", backend="Vitis",
+        output_dir=str(tmp_path / "prj"), part="xc7vx485tffg1927-2", clock_period=5,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("conv", [hex_conv, hgq_conv])
+def test_two_branches_with_the_same_input_quantizer_export_exactly(tmp_path, conv):
+    """hls4ml alone stops on 'Heterogenous quantization', whatever the layers of the branches."""
+    model = two_branches(conv)
+    x = np.random.default_rng(0).uniform(-1, 1, (8, H, W, 2)).astype("float32")
+    reference = [keras.ops.convert_to_numpy(y) for y in model(x)]
+    hls_model = convert_two_branches(tmp_path, model)
+    hls_model.compile()
+    for simulated, expected in zip(hls_model.predict(x), reference):
+        assert np.abs(expected).max() > 0
+        np.testing.assert_array_equal(simulated.reshape(expected.shape), expected)
+
+
+def test_two_branches_with_different_input_quantizers_are_explained(tmp_path):
+    with pytest.warns(UserWarning, match="left_iq, right_iq.* cannot be merged"):
+        with pytest.raises(NotImplementedError, match="Heterogenous"):
+            convert_two_branches(tmp_path, two_branches(hex_conv, same=False))

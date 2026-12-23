@@ -21,6 +21,8 @@ Usage::
     hls_model = hls4ml.converters.convert_from_keras_model(patched, ...)
 """
 
+import copy
+import warnings
 from pathlib import Path
 
 import hls4ml
@@ -273,14 +275,42 @@ def _layer_option(node, key, default=None):
 
 
 def _accum_override(node):
-    """The accumulator type the user set in the layer config (``AccumPrecision``), or None.
+    """The accumulator type the user set in the layer config, or None.
 
     ``config["LayerName"][name]["AccumPrecision"] = "ap_fixed<W,I>"``, or the same key in the
-    layer's ``LayerType`` entry or in ``Model`` (see ``_layer_option``). Nodes without a model
-    (stand-alone calls) have none.
+    layer's ``LayerType`` entry or in ``Model`` (see ``_layer_option``); else hls4ml's own key,
+    ``config["LayerName"][name]["Precision"]["accum"]``, unless it is ``auto``. Nodes without a
+    model (stand-alone calls) have none.
     """
     value = _layer_option(node, "AccumPrecision")
-    return str(value) if value else None
+    return str(value) if value else _precision_accum(node)
+
+
+def _precision_accum(node):
+    """The ``accum`` key of the ``Precision`` of the layer, its type or the model, or None.
+
+    Only that key: a single type given for the whole layer (or the model default) is not a request
+    for a narrow accumulator, which is sized from the types that enter it. ``auto`` is what
+    ``config_from_keras_model(granularity="name")`` writes for every layer; it used to be the only
+    value that did what it said, any other was ignored without a word.
+    """
+    config = getattr(getattr(node, "model", None), "config", None)
+    for table, key in (
+        ("layer_name_precision", str(getattr(node, "name", "")).lower() + "_accum"),
+        ("layer_type_precision", str(getattr(node, "class_name", "")).lower() + "_accum"),
+        ("model_precision", "accum"),
+    ):
+        value = (getattr(config, table, None) or {}).get(key)
+        if value is None or str(value).lower() == "auto":
+            continue
+        if str(value).startswith("ap_"):
+            return str(value)
+        # hls4ml's own spelling (fixed<16,6>, ufixed<8,0,RND,SAT>...) or a type object
+        from hls4ml.backends.fpga.fpga_types import APTypeConverter
+
+        precision = config.backend.convert_precision_string(value)
+        return APTypeConverter().convert(precision).definition_cpp()
+    return None
 
 
 def _exact_accumulator(node):
@@ -343,8 +373,8 @@ def _accum_type_str(node, n_terms):
       bits are those of the exact product, ``f_weight + f_input`` (or the bias's, if finer), so
       nothing is dropped, and the integer bits get the carry of the bias addition. It costs
       accumulator width, hence logic;
-    * ``AccumPrecision`` (a layer): the type itself, which replaces all of this (see
-      ``QConv2d.accum_type`` for the exact one).
+    * ``AccumPrecision`` (a layer), or ``accum`` in its ``Precision``: the type itself, which
+      replaces all of this (see ``QConv2d.accum_type`` for the exact one).
     """
     import math
 
@@ -477,11 +507,29 @@ def _grid_shape(n_frames, height, width, channels):
     return [height, width, channels]
 
 
-def _refuse_frames_in_parallel(node):
-    if node.attributes.get("n_frames", 1) > 1:
-        raise NotImplementedError(
-            f'layer "{node.name}": the 3D hexagonal layers are exported for io_stream only.'
-        )
+def _n_output_pixels(node):
+    a = node.attributes
+    return a.get("n_frames", 1) * a["out_height"] * a["out_width"]
+
+
+def _partition_params(node, params):
+    """The output pixels computed per iteration, and the number of iterations (io_parallel)."""
+    n_out = _n_output_pixels(node)
+    params["n_pixels"] = _choose_parallelization(node, n_out)
+    params["n_partitions"] = n_out // params["n_pixels"]
+
+
+def _indices_params(node, params):
+    """The neighbor table as a C initializer, and its length.
+
+    The frames of a 3D layer follow one another in the array that the io_parallel kernels read: one
+    table per frame, each on its own pixels. The io_stream kernels do not read it."""
+    table = np.asarray(node.get_attr("indices_data")).reshape(-1)
+    n_in = node.attributes["in_height"] * node.attributes["in_width"]
+    n_tables = 1 if _is_stream(node) else node.attributes.get("n_frames", 1)
+    tables = [np.where(table < 0, -1, table + frame * n_in) for frame in range(n_tables)]
+    params["indices_vals"] = _int_csv(np.concatenate(tables))
+    params["n_indices"] = n_tables * table.size
 
 
 # ---------------------------------------------------------------------------
@@ -491,9 +539,8 @@ def _refuse_frames_in_parallel(node):
 # variants selected by IOType:
 #   io_stream   -> nnet_hex_conv_linebuffer_stream.h  (real line buffer: only
 #                  rows_resident+1 image rows resident; the memory win).
-#   io_parallel -> nnet_hex_conv_linebuffer.h         (frame-buffered gather+MAC;
-#                  a warning is printed because line buffering only reduces
-#                  memory in io_stream).
+#   io_parallel -> nnet_hex_conv_linebuffer.h         (the whole frame is in registers;
+#                  ParallelizationFactor output pixels per iteration).
 # ---------------------------------------------------------------------------
 
 
@@ -608,6 +655,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
     static const bool     dataflow     = {dataflow};
     static const unsigned n_pixels     = {n_pixels};
     static const unsigned n_partitions = {n_partitions};
+    static const bool     folded       = {folded};
     static const unsigned reuse_factor = {reuse};
     // io_parallel multiplier budget: n_pixels output pixels are computed per
     // partition-loop iteration, hence the n_pixels factor. The io_stream kernel
@@ -615,7 +663,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
     static const unsigned multiplier_limit =
         DIV_ROUNDUP(n_pixels * num_weight_rows * n_chan * n_filt, reuse_factor);
     static const unsigned row_map[k];
-    static const int indices[out_height * out_width * k];
+    static const int indices[{n_indices}];
     static const int off_even[k][2];
     static const int off_odd[k][2];
     typedef {mac_weights_t.name} weight_t;
@@ -666,12 +714,11 @@ class HexConvLineBufferConfigTemplate(LayerConfigTemplate):
         ):
             params[a] = node.attributes[a]
         params["n_frames"] = node.attributes.get("n_frames", 1)
-        n_out = node.attributes["out_height"] * node.attributes["out_width"]
-        pf = _choose_parallelization(node, n_out)
-        params["n_pixels"] = pf
-        params["n_partitions"] = n_out // pf
+        _partition_params(node, params)
+        style = getattr(node.model.config, "pipeline_style", None)
+        params["folded"] = "true" if style != "pipeline" and int(params["reuse"]) > 1 else "false"
         params["row_map_vals"] = _int_csv(node.get_attr("row_map_data"))
-        params["indices_vals"] = _int_csv(node.get_attr("indices_data"))
+        _indices_params(node, params)
         off_even = node.get_attr("off_even_data")
         off_odd = node.get_attr("off_odd_data")
         params["off_even_vals"] = _int_pairs_csv(off_even)
@@ -715,13 +762,6 @@ class HexConvLineBufferFunctionTemplate(FunctionCallTemplate):
         params["output"] = node.get_output_variable().name
         if _is_stream(node):
             return self.template_stream.format(**params)
-        _refuse_frames_in_parallel(node)
-        print(
-            f'WARNING: layer "{node.name}" uses the linebuffer strategy under '
-            "io_parallel, where a line buffer gives no memory benefit (the gather "
-            "im2col is already frame-buffered). Falling back to the frame-buffered "
-            "gather+MAC kernel. Use io_type='io_stream' to get the line-buffer win."
-        )
         return self.template.format(**params)
 
 
@@ -804,7 +844,9 @@ struct config{index} : nnet::hex_pool_linebuffer_config {{
     static const unsigned col_span      = {col_span};
     static const int      dc_max        = {dc_max};
     static const unsigned reuse_factor  = {reuse};
-    static const int indices[out_height * out_width * k];
+    static const unsigned n_pixels      = {n_pixels};
+    static const unsigned n_partitions  = {n_partitions};
+    static const int indices[{n_indices}];
     static const int off_even[k][2];
     static const int off_odd[k][2];
 }};
@@ -842,7 +884,8 @@ class HexPoolLineBufferConfigTemplate(LayerConfigTemplate):
         ):
             params[a] = node.attributes[a]
         params["n_frames"] = node.attributes.get("n_frames", 1)
-        params["indices_vals"] = _int_csv(node.get_attr("indices_data"))
+        _partition_params(node, params)
+        _indices_params(node, params)
         off_even = node.get_attr("off_even_data")
         off_odd = node.get_attr("off_odd_data")
         params["off_even_vals"] = _int_pairs_csv(off_even)
@@ -871,17 +914,11 @@ class HexPoolLineBufferFunctionTemplate(FunctionCallTemplate):
         params["output"] = node.get_output_variable().name
         if _is_stream(node):
             return self.template_stream.format(**params)
-        _refuse_frames_in_parallel(node)
-        print(
-            f'WARNING: layer "{node.name}" uses the linebuffer strategy under '
-            "io_parallel (no line-buffer benefit); using the frame-buffered pool "
-            "kernel. Use io_type='io_stream' for the line-buffer win."
-        )
         return self.template.format(**params)
 
 
 # ---------------------------------------------------------------------------
-# Depth stage of the 3D layers (HexDepthStack / HexDepthPool), io_stream only.
+# Depth stage of the 3D layers (HexDepthStack / HexDepthPool).
 # See nnet_hex_depth_stream.h: a delay line of depth_size - 1 frames in front of
 # the 2D kernel, which then runs on n_frames = n_depth_out frames.
 # ---------------------------------------------------------------------------
@@ -952,9 +989,9 @@ struct config{index} : nnet::hex_depth_config {{
 }};\n"""
 
 hex_depth_function_template = (
-    "nnet::hex_depth_{kind}_stream<{input_t}, {output_t}, {config}>({input}, {output});"
+    "nnet::hex_depth_{kind}<{input_t}, {output_t}, {config}>({input}, {output});"
 )
-hex_depth_include_list = ["nnet_utils/nnet_hex_depth_stream.h"]
+hex_depth_include_list = ["nnet_utils/nnet_hex_depth.h", "nnet_utils/nnet_hex_depth_stream.h"]
 
 
 class _HexDepthConfigTemplate(LayerConfigTemplate):
@@ -981,12 +1018,8 @@ class _HexDepthFunctionTemplate(FunctionCallTemplate):
         self.template = hex_depth_function_template
 
     def format(self, node):
-        if not _is_stream(node):
-            raise NotImplementedError(
-                f'layer "{node.name}": the 3D hexagonal layers are exported for io_stream only.'
-            )
         return self.template.format(
-            kind=self._kind,
+            kind=self._kind + ("_stream" if _is_stream(node) else ""),
             config=f"config{node.index}",
             input_t=node.get_input_variable(node.inputs[0]).type.name,
             output_t=node.get_output_variable().type.name,
@@ -1521,26 +1554,115 @@ def _require_hls4ml_version():
         )
 
 
-def _register_pool_result_precision():
-    """Give the hex max pooling the type of its input when its result type is left to ``auto``.
+def _infer_conv_precision(opt, node, types_to_infer):
+    """The types of a hex convolution left to ``auto``: its result gets the accumulator type.
+
+    That is what hls4ml does for its own convolutions, whose accumulator and result share one type.
+    The weights and the bias get the model default, as theirs do without a quantizer.
+    """
+    inferred = []
+    for name in ("mac_weights_t", "mac_bias_t"):  # first: the accumulator is sized from them
+        if name in types_to_infer:
+            opt._infer_default_type(node, name)
+            inferred.append(name)
+    wanted = [name for name in ("accum_t", "result_t") if name in types_to_infer]
+    if not wanted:
+        return inferred
+    n_terms = node.get_attr("k") * node.get_attr("n_chan")
+    try:
+        precision = node.model.config.backend.convert_precision_string(
+            _accum_type_str(node, n_terms)
+        )
+    except Exception:
+        precision = None
+    if getattr(precision, "integer", None) is None:
+        return inferred  # weights that are not fixed point: the model default, as before
+    for name in wanted:
+        chosen = copy.copy(precision)
+        maximum = opt._get_maximum_precision(node)
+        if name == "result_t" and maximum is not None:  # config["Model"]["Precision"]["maximum"]
+            chosen.width = min(chosen.width, maximum.width)
+            chosen.integer = min(chosen.integer, maximum.integer)
+        node.types[name].name = f"{node.name}_{name}"
+        node.types[name].precision = chosen
+        inferred.append(name)
+    return inferred
+
+
+def _passes_a_hex_conv_on(node):
+    """Whether the node is an activation that returns the values of a hex convolution, or zero."""
+    if node.class_name != "Activation" or node.get_attr("activation") not in ("relu", "linear"):
+        return False
+    source = node.get_input_node()
+    return source is not None and source.class_name == "HHexConvLineBuffer"
+
+
+def _register_pipeline_style():
+    """Let hls4ml see that a hex convolution computes its output pixels a few at a time.
+
+    In ``io_parallel``, hls4ml picks the ``dataflow`` style when a model has a convolution with
+    ``ParallelizationFactor`` below its number of output pixels (the default is 1), but it only
+    looks at its own ``Conv1D`` / ``Conv2D``. A model whose convolutions are all hexagonal got the
+    ``pipeline`` style, whose top-level PIPELINE unrolls every loop: the whole layer in parallel,
+    3584 products instead of 56 for a 2 -> 4 channel layer on an 8x8 grid, whatever the factor.
+    """
+    try:
+        from hls4ml.model.optimizer import get_optimizer
+
+        opt = get_optimizer("vivado:set_pipeline_style")
+        native, set_style = opt._maybe_set_dataflow_conv_layers, opt._set_pipeline_style
+    except Exception:
+        return
+    if getattr(opt, "_hex_style_patched", False):
+        return
+
+    def _maybe_set_dataflow_conv_layers(model):
+        if native(model):
+            return True
+        for node in model.get_layers():
+            if node.class_name == "HHexConvLineBuffer":
+                factor = model.config.get_layer_config_value(node, "ParallelizationFactor", 1)
+                if int(factor) < _n_output_pixels(node):
+                    set_style(model, "dataflow")
+                    return True
+        return False
+
+    opt._maybe_set_dataflow_conv_layers = _maybe_set_dataflow_conv_layers
+    opt._hex_style_patched = True
+
+
+def _register_result_precision():
+    """Give the hex layers a result type that holds their output when it is left to ``auto``.
 
     hls4ml's ``infer_precision_types`` pass only knows its own layer classes: for any other it
-    falls back to the model default precision. A max pooling returns one of its inputs, so with an
-    input wider than the default (a convolution whose result type was set by hand) the pooled
-    values wrapped silently. hls4ml's own pooling layers get the input type; so do these now.
-    Relies on a private method of that pass: if it is not there, nothing is changed.
+    falls back to the model default precision, and the values beyond it wrapped silently.
+
+    * A max pooling returns one of its inputs: it gets the type of its input, as hls4ml's own
+      pooling layers do.
+    * A convolution gets the type of its accumulator, as hls4ml's own do (see
+      ``_infer_conv_precision``).
+    * A ReLU right after a hex convolution (its ``activation="relu"`` is exported as a layer of its
+      own) gets the type of the convolution. hls4ml leaves an activation at the model default,
+      where the sums that the convolution now holds would wrap one layer later.
+
+    Relies on private methods of that pass: if they are not there, nothing is changed.
     """
     try:
         from hls4ml.model.optimizer import get_optimizer
 
         opt = get_optimizer("infer_precision_types")
         infer, matching = opt._infer_precision, opt._infer_output_matching_precision
+        opt._infer_default_type, opt._get_maximum_precision  # used by _infer_conv_precision
     except Exception:
         return
-    if getattr(opt, "_hex_pool_patched", False):
+    if getattr(opt, "_hex_result_patched", False):
         return
 
     def _infer_precision(node, types_to_infer):
+        if node.class_name == "HHexConvLineBuffer":
+            return _infer_conv_precision(opt, node, types_to_infer)
+        if types_to_infer == ["result_t"] and _passes_a_hex_conv_on(node):
+            return matching(node, types_to_infer)
         # layers that only move or select input values: the result has the input type
         if node.class_name in (
             "HHexPoolLineBuffer",
@@ -1555,10 +1677,76 @@ def _register_pool_result_precision():
         return infer(node, types_to_infer)
 
     opt._infer_precision = _infer_precision
-    opt._hex_pool_patched = True
+    opt._hex_result_patched = True
 
 
-_KNOWN_BACKENDS = ("Vivado", "Vitis")
+_KNOWN_BACKENDS = ("Vivado", "Vitis", "VivadoAccelerator")
+
+
+def _register_quantizer_merge():
+    """Merge the equal activation quantizers that read one tensor, before the bit-exact flow.
+
+    In ``io_stream``, hls4ml 1.3.0 has no kernel for a quantizer: it must melt into the type of the
+    layer before it, which hls4ml only does when that layer feeds nothing else. Two branches that
+    each quantize their input (what the EBOPs need) therefore stop the conversion, with a message
+    about heterogeneous quantization, even when the two quantizers are the same. Here the branches
+    then read a single one, which melts as usual: same values, and the types hls4ml would give a
+    model written with one shared quantizer. This holds for the quantizers of HGQ2's own layers as
+    well as for those that ``freeze`` leaves in the model. Quantizers that differ are left alone,
+    with a warning that says what stops the conversion.
+    """
+    try:
+        from hls4ml.model.flow.flow import get_flow
+        from hls4ml.model.optimizer import ModelOptimizerPass, register_pass
+        from hls4ml.model.optimizer.passes.hgq_proxy_model import FixedPointQuantizer
+
+        flow = get_flow("convert").optimizers
+        position = flow.index("bit_exact")
+    except (ImportError, AttributeError, ValueError):  # an hls4ml without the bit-exact flow
+        return
+    if "hex_merge_equal_quantizers" in flow:
+        return
+
+    def same(a, b):
+        return (
+            (a.SAT, a.RND) == (b.SAT, b.RND)
+            and not a.overrides
+            and not b.overrides
+            and all(np.array_equal(x, y) for x, y in zip(a.mask_kbi, b.mask_kbi))
+        )
+
+    def readers_of(model, tensor):
+        return [node for node in model.graph.values() if tensor in node.inputs]
+
+    def merge(model):
+        for tensor in [output for node in model.graph.values() for output in node.outputs]:
+            kept = []
+            for node in readers_of(model, tensor):
+                if not isinstance(node, FixedPointQuantizer):
+                    continue
+                output = node.outputs[0]
+                twin = next((other for other in kept if same(node, other)), None)
+                if twin is None or output in model.outputs:
+                    kept.append(node)
+                    continue
+                for reader in readers_of(model, output):
+                    reader.inputs = [twin.outputs[0] if t == output else t for t in reader.inputs]
+                model.remove_node(node)
+            readers = readers_of(model, tensor)
+            if kept and len(readers) > 1 and model.config.get_config_value("IOType") == "io_stream":
+                warnings.warn(
+                    f"{len(readers)} layers read the tensor {tensor!r}, and the quantizers among "
+                    f"them ({', '.join(node.name for node in kept)}) cannot be merged into one. "
+                    "hls4ml has no io_stream kernel for them: expect it to stop with 'Heterogenous "
+                    "quantization for activations...'. Give every branch the same input quantizer, "
+                    "with bit widths that are not trained apart (trainable=False).",
+                    stacklevel=2,
+                )
+        return True  # done: hls4ml does not run it again on this model
+
+    name = "hex_merge_equal_quantizers"
+    register_pass(name, ModelOptimizerPass(name, merge))
+    flow.insert(position, name)
 
 
 def register_hex_gather_layers(backend_name=None):
@@ -1568,12 +1756,12 @@ def register_hex_gather_layers(backend_name=None):
     model went through ``patch_model_for_hls(..., strategy='linebuffer')`` (the
     default).  Idempotent — safe to call multiple times.
 
-    ``backend_name``: ``"Vivado"``, ``"Vitis"`` or nothing all do the same thing, and cover both
-    backends: the templates go to ``"Vivado"`` (the Vitis flow applies the Vivado templates, so
-    registering them twice only formatted every layer twice) and the kernel sources to both, each
-    backend copying its own. Registering one of the two and converting with the other therefore
-    works. (It used not to: the conversion failed at compile time on a missing
-    ``nnet_hex_conv_linebuffer.h``.) Any other name gets the templates and the sources itself.
+    ``backend_name``: ``"Vivado"``, ``"Vitis"``, ``"VivadoAccelerator"`` or nothing all do the same
+    thing, and cover the three backends. The templates go to ``"Vivado"``, whose flow the two others
+    run, and the kernel sources to each, since a backend only copies its own (without them, the
+    conversion fails at compile time on a missing ``nnet_hex_conv_linebuffer.h``). The function
+    calls go to ``"Vitis"`` as well: ``MultiModelGraph`` renames the input of each sub-graph, then
+    applies the Vitis templates only. Any other name gets the templates and the sources itself.
     """
     global _registered
     if not _registered:
@@ -1588,7 +1776,9 @@ def register_hex_gather_layers(backend_name=None):
         hls4ml.model.layers.register_layer("HHexDepthPool", HHexDepthPool)
 
         _register_bit_exact_kif()
-        _register_pool_result_precision()
+        _register_result_precision()
+        _register_pipeline_style()
+        _register_quantizer_merge()
         _registered = True
 
     known = {name.lower(): name for name in _KNOWN_BACKENDS}
@@ -1606,28 +1796,39 @@ def register_hex_gather_layers(backend_name=None):
             if strict:
                 raise
             continue  # only the backends this hls4ml has
-        _register_backend(backend, templates=(name == template_name))
+        _register_sources(backend)
+        if name == template_name:
+            _register_templates(backend, _CONFIG_TEMPLATES + _FUNCTION_TEMPLATES)
+        elif name == "Vitis":
+            _register_templates(backend, _FUNCTION_TEMPLATES)
         _registered_backends.add(name)
 
 
-def _register_backend(backend, templates=True):
-    """Register the kernel sources of the hex layers with a backend, and the templates if asked."""
-    if templates:
-        # Register config + function templates
-        backend.register_template(HexConvLineBufferConfigTemplate)
-        backend.register_template(HexConvLineBufferFunctionTemplate)
-        backend.register_template(HexConvLineBuffer3DConfigTemplate)
-        backend.register_template(HexConvLineBuffer3DFunctionTemplate)
-        backend.register_template(HexPoolLineBufferConfigTemplate)
-        backend.register_template(HexPoolLineBufferFunctionTemplate)
-        backend.register_template(HexPoolLineBuffer3DConfigTemplate)
-        backend.register_template(HexPoolLineBuffer3DFunctionTemplate)
-        backend.register_template(HexDepthStackConfigTemplate)
-        backend.register_template(HexDepthStackFunctionTemplate)
-        backend.register_template(HexDepthPoolConfigTemplate)
-        backend.register_template(HexDepthPoolFunctionTemplate)
+_CONFIG_TEMPLATES = (
+    HexConvLineBufferConfigTemplate,
+    HexConvLineBuffer3DConfigTemplate,
+    HexPoolLineBufferConfigTemplate,
+    HexPoolLineBuffer3DConfigTemplate,
+    HexDepthStackConfigTemplate,
+    HexDepthPoolConfigTemplate,
+)
+_FUNCTION_TEMPLATES = (
+    HexConvLineBufferFunctionTemplate,
+    HexConvLineBuffer3DFunctionTemplate,
+    HexPoolLineBufferFunctionTemplate,
+    HexPoolLineBuffer3DFunctionTemplate,
+    HexDepthStackFunctionTemplate,
+    HexDepthPoolFunctionTemplate,
+)
 
-    # Register HLS C++ source files (Phase 4 — must exist alongside this file)
+
+def _register_templates(backend, templates):
+    for template in templates:
+        backend.register_template(template)
+
+
+def _register_sources(backend):
+    """Register the kernel sources of the hex layers with a backend, which copies them."""
     here = Path(__file__).parent
     for fname in (
         "nnet_hex_conv_linebuffer.h",
@@ -1638,6 +1839,7 @@ def _register_backend(backend, templates=True):
         "nnet_hex_pool_linebuffer_stream.h",
         "nnet_hex_pool_linebuffer_3d.h",
         "nnet_hex_pool_linebuffer_3d_stream.h",
+        "nnet_hex_depth.h",
         "nnet_hex_depth_stream.h",
     ):
         p = here / fname

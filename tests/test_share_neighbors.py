@@ -124,6 +124,21 @@ def test_diag_sym_reject_kernel_size_3(mode):
         weight_maps_2d(3, mode)
 
 
+@pytest.mark.parametrize("mode", ["ring", "diag", "sym"])
+def test_kernel_size_0_has_one_weight_in_every_mode(mode):
+    maps, num = weight_maps_2d(0, mode)
+    assert num == 1 and [m.tolist() for m in maps] == [[[0]]]
+    layer = hgly.Conv2d(3, kernel_size=0, share_neighbors=mode)
+    plain = hgly.Conv2d(3, kernel_size=0)
+    x = np.random.default_rng(0).normal(size=(2, 5, 6, 2)).astype("float32")
+    layer(x), plain(x)
+    weights, bias = layer.get_weights()
+    plain.set_weights([weights[None], bias])
+    np.testing.assert_array_equal(
+        keras.ops.convert_to_numpy(layer(x)), keras.ops.convert_to_numpy(plain(x))
+    )
+
+
 def test_unknown_mode_rejected():
     with pytest.raises(ValueError):
         hgly.Conv2d(3, kernel_size=1, share_neighbors="bogus")

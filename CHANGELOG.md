@@ -3,6 +3,103 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+## [0.7.3] - 2026-12-23
+
+Faster on PyTorch, right EBOPs and accumulators for the FPGA export, and `io_parallel`. **Two results
+change without a change of code**: the EBOPs of the quantized layers with `share_neighbors` are lower, so a `beta` or a
+target tuned on them has to be set again, and the results of the exported convolutions left to `auto` are wider (see
+Fixed).
+
+### Added
+
+- **`parallelization_factor` on the quantized convolutions**: how many output positions the EBOPs count, as
+  in HGQ2's convolutions. The default, -1, is every position, as before; 1 is the hardware of the `io_stream`
+  export, one multiplier bank for all of them, and makes layers of different grids comparable. In logic
+  synthesis, eight layers have 0.54 to 0.76 LUT per EBOP counted that way, where the ratio varies about 50
+  times with the totals (`guides/quantization.md`).
+- **Two branches that quantize the same tensor the same way can be exported to hls4ml** (`io_stream`), with
+  the hexagonal layers and with HGQ2's own. hls4ml stopped on "Heterogenous quantization for activations";
+  the only way out was one quantizer before the branches, whose layers then no longer counted their EBOPs.
+  When the quantizers differ, a warning names them before hls4ml stops.
+- `check_hls_config` warns when the result types left to `auto` add up from one layer to the next, as they do
+  in a model without HGQ2 quantizers, and gives the width that each layer reaches (see the `auto` results
+  below).
+- **`io_parallel` export of the hexagonal layers, 2D and 3D, for small grids.** The kernels were co-simulated in
+  RTL, `ParallelizationFactor` sets how many output pixels are computed at a time and `ReuseFactor` the
+  cycles of each group, `Conv3d` and `MaxPool3d` have a depth stage there too, and per-pixel activation
+  quantizers work. `check_hls_config` no longer refuses `io_type="io_parallel"`: it warns when a tensor has
+  more than 2048 values (`allow_unvalidated` is ignored). `tests/smoke_cosim_dataflow.py --parallel N` runs
+  the co-simulation.
+- A quantized convolution without `iq_conf`, whose EBOPs are therefore not counted, says so in a warning when
+  it is built; `enable_ebops=False` silences it.
+
+### Fixed
+
+- **The EBOPs of a layer with `share_neighbors` were 2.7 to 4.2 times too high** (one and two rings, 16
+  filters). They counted a multiplication per neighbour; the exported kernel adds the inputs that share a
+  weight and multiplies once. **The EBOPs of these layers, hence `beta * EBOPs`, are lower than before**:
+  a `beta` or a target tuned on them has to be set again. The other layers are unchanged. The QAT notebook
+  is run again with a final `beta` of `1e-6` instead of `3e-7`, chosen over 5 to 15 seeds.
+- **hls4ml export: the result of a hex convolution left to `auto` wrapped around silently.** hls4ml infers
+  the result type of its own convolutions from their accumulator, but fell back to the model default for
+  ours: with `config_from_keras_model(granularity="name")` and its default `fixed<16,6>`, every sum beyond
+  32 wrapped, in C simulation and in hardware, without a warning (`Conv2D` gets `fixed<38,18>` in the same
+  model). The result now has the type of the accumulator, capped by `config["Model"]["Precision"]
+  ["maximum"]` when it is set, and a ReLU right after the convolution (its `activation="relu"`) has the type
+  of the convolution. A result type set in the config is kept, and the HGQ2 bit-exact flow is not
+  concerned. **Exports that relied on the default get wider streams, hence more logic**, and the widths add up from
+  one layer to the next: 41, 59, then 91 bits in the float design of the QAT notebook (`ap_fixed<24,12>`),
+  with 368,000 LUT instead of 54,000. Set `result` in the `Precision` of the layers to choose the width, as
+  the notebook now does; `check_hls_config` warns about it.
+  A ReLU that does not directly follow the hex convolution (after a batch normalization...) still gets the
+  model default from hls4ml, as it does after a `Conv2D`: set its `result` too.
+- **hls4ml export: `Precision["accum"]` of a hex convolution was ignored silently**; only `AccumPrecision`
+  was read. It now sets the accumulator type (`AccumPrecision` wins if both are set).
+- **hls4ml export in `io_parallel`: a model whose convolutions are all hexagonal was computed entirely in
+  parallel**, whatever its `ParallelizationFactor`, because hls4ml only looks at its own convolutions to choose
+  the pipeline style: 2875 DSP and 264,000 FF for a 2 -> 4 channel layer on an 8x8 grid, now 52 and 11,000. With
+  `ReuseFactor=7`, 8 DSP instead of 512. The max pooling takes 11,000 LUT instead of 34,000 (8x8, 4 channels).
+- **hls4ml export with the `VivadoAccelerator` backend failed at compile time** (missing kernel headers) unless
+  `register_hex_gather_layers("VivadoAccelerator")` was called. Any registration now covers it, like Vivado and
+  Vitis.
+- **A model with hexagonal layers could not be split with hls4ml's `MultiModelGraph`**: the first layer of a
+  sub-graph kept the name of its former input, and the project did not compile. Three sub-graphs stitched in
+  Vivado now give the values of Keras in RTL simulation (`io_stream`).
+- `tests/smoke_cosim_dataflow.py` co-simulated inputs that were all zero (hls4ml's test bench reads them only
+  when it also gets the expected outputs). It now uses real ones and compares the RTL with Keras.
+- **`verify_against` accepted wrong models.** A NaN in an output passed (every comparison with NaN is
+  false), and outputs of different shapes were compared after broadcasting: (1, 1) against (1, 5) gave 0.
+  Outputs that are not finite, or whose shapes differ by more than axes of length one, now raise.
+- **`load_torch_state_dict` could not load a model with a `BatchNormalization`**: mapped, the layer had no
+  loader; not mapped, it was refused. It is now loaded (its features are reordered after a `Flatten`, like
+  the weights of a `Dense`), with a warning when its `epsilon` is not PyTorch's default, since the state
+  dict does not hold it. A new argument `ignore` names the layers of other types, whose weights you set
+  yourself. Both checks now come before any weight is copied.
+- **A `*_CustomKernel` layer with `trainable=True`, frozen by `layer.trainable = False` and then saved and
+  loaded, could not be thawed**: its kernels came back as untrainable weights. The two flags are now saved
+  apart (key `layer_trainable`, written only for a frozen layer, which earlier versions cannot read).
+- `patch_model_for_hls` names the raw operations (`a + b`, `keras.ops.*`) of a model it refuses and the
+  layers to use instead; the error spoke of a shared layer or of another model.
+- `share_neighbors="diag"` and `"sym"` accept `kernel_size=0` (one weight), as `"ring"` did.
+- **`benchmarks/bench.py` did not wait for the results of JAX and TensorFlow on a GPU**, nor of JAX on a CPU,
+  and timed the launch of the computation: compiled JAX looked up to ten times faster than it is. All
+  backends now wait for the result of each call. The tables and conclusions of the benchmarks README are
+  redone.
+
+### Changed
+
+- **The hex convolutions are faster on the torch backend**: 1.6 to 4.5 times on 18 cases (forward and
+  backward of one layer, 2D and 3D, 0 to 5 rings, i7 CPU and RTX 3090 Ti); on a small CNN on that GPU,
+  `predict` 4.6 -> 1.8 ms per batch and `fit` 8.1 -> 4.9 ms. Keras runs torch eagerly, so the sub-kernel
+  decomposition cost about twenty dispatched operations per layer, most of its time. There a convolution
+  is now two dense ones, one per parity of the output columns (`_torch_conv.py`). The weights, their names
+  and saved models are unchanged; the outputs are the same up to the rounding of the sums (1e-11 in
+  float64). JAX, TensorFlow and the pooling layers are unchanged.
+- The README is shorter: the details moved to `guides/quantization.md` and `guides/hls4ml.md`. Its links and images are
+  absolute, so they work on PyPI too.
+
 ## [0.7.2] - 2026-11-14
 
 Hardware only: the Keras layers are unchanged, and so is the firmware of the convolutions at

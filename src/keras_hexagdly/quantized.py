@@ -5,6 +5,8 @@ this module when hgq2 is installed (so that saved models load), and works withou
 
 Convolutions with an input quantizer also count EBOPs (HGQ2's cost measure, see ``_compute_ebops``)
 and add ``beta * EBOPs`` to the loss while training, so HGQ2's FreeEBOPs / BetaPID callbacks work.
+``parallelization_factor=1`` counts them for one output position, the hardware of the ``io_stream``
+export; the default (-1) counts every position, as HGQ2 does.
 
 Every quantized layer is the hexagonal layer it is named after, plus HGQ2 quantizers that you switch
 on one by one with a ``QuantizerConfig``:
@@ -49,6 +51,7 @@ and jax backends; on TensorFlow HGQ2's own quantizers do not support ``mixed_flo
 
 import math
 import re
+import warnings
 
 import keras
 import numpy as np
@@ -62,6 +65,7 @@ from .layers import (
     MaxPool2d,
     MaxPool3d,
     _require_static_spatial,
+    _stacklevel_outside_package,
 )
 
 try:
@@ -90,7 +94,8 @@ __all__ = [
 ]
 
 _QUANTIZER_ARGS = ("kq_conf", "bq_conf", "iq_conf", "oq_conf")
-_EBOPS_ARGS = ("enable_ebops", "beta0", "ebops_factor")
+_EBOPS_ARGS = ("enable_ebops", "beta0", "ebops_factor", "parallelization_factor")
+_ADDER_EBOPS = 0.65  # what one bit of an addition costs, as in HGQ2's QSum
 _PRUNED = "ap_fixed<2,1>"  # what is left to represent when every value was pruned away
 # HGQ2 mode names that exist as AP_<name> in ap_types. The stochastic roundings (S_RND, S_RND_CONV)
 # are for training only and have no hardware equivalent.
@@ -200,6 +205,7 @@ class _Quantized:
         enable_ebops=None,
         beta0=None,
         ebops_factor=1.0,
+        parallelization_factor=-1,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -237,8 +243,16 @@ class _Quantized:
         # EBOPs (HGQ2's cost measure, read by its FreeEBOPs / BetaPID callbacks): need the bit
         # widths of the input, hence an input quantizer
         if enable_ebops is None:
-            enable_ebops = global_config["enable_ebops"] and iq_conf is not None
-            enable_ebops = enable_ebops and self._has_weights
+            enable_ebops = global_config["enable_ebops"] and self._has_weights
+            if enable_ebops and iq_conf is None:
+                warnings.warn(
+                    f"{type(self).__name__} {self.name!r} has no input quantizer (iq_conf): its "
+                    "EBOPs are not counted, neither in the total of FreeEBOPs / BetaPID nor in the "
+                    "loss. The quantizer of the layer before does not replace it. Give it an "
+                    "iq_conf, or enable_ebops=False if this is what you want.",
+                    stacklevel=_stacklevel_outside_package(),
+                )
+                enable_ebops = False
         elif enable_ebops and not (self._has_weights and iq_conf is not None):
             raise ValueError(
                 "enable_ebops needs a layer with weights and an input quantizer (iq_conf): the "
@@ -247,8 +261,17 @@ class _Quantized:
         self.enable_ebops = bool(enable_ebops)
         self._beta0 = float(global_config["beta0"] if beta0 is None else beta0)
         self.ebops_factor = float(ebops_factor)
+        if isinstance(parallelization_factor, bool) or int(parallelization_factor) != (
+            parallelization_factor
+        ):
+            raise ValueError(
+                "parallelization_factor must be an integer (-1: every output position), got "
+                f"{parallelization_factor!r}."
+            )
+        self.parallelization_factor = int(parallelization_factor)
         self._beta = self._ebops = None
-        self._ebops_pass = False  # True while the bit widths, not the values, go through the layer
+        # "bits" / "taps" while the bit widths, not the values, go through the layer
+        self._ebops_pass = False
 
     # -- the tensors that are quantized ---------------------------------------------------------
     def _kernel_sources(self):
@@ -269,7 +292,14 @@ class _Quantized:
 
     def _materialize_kernels(self):
         """Same as the hexagonal layer's, but the kernels (and the bias) are the quantized ones."""
-        if self.share_neighbors:
+        if self._ebops_pass == "taps":  # one output per shared weight: the sum of its cells
+            groups = self._kernel_sources()[0].shape[:-2]
+            count = int(np.prod(groups))
+            select = keras.ops.reshape(keras.ops.eye(count, dtype="float32"), (*groups, 1, count))
+            for i in range(self.hexbase_size + 1):
+                kernel = keras.ops.take(select, self._ring_idx[i], axis=self._ring_axis())
+                setattr(self, "kernel" + str(i), kernel)
+        elif self.share_neighbors:
             ring = self._quantize(self._kqs[0], self.ring_weights)
             for i in range(self.hexbase_size + 1):
                 kernel = keras.ops.take(ring, self._ring_idx[i], axis=self._ring_axis())
@@ -348,27 +378,72 @@ class _Quantized:
     def _compute_ebops(self, shape):
         """The EBOPs of the layer for one sample: the bit widths of the input, convolved with those
         of the kernels the way the values are (so a pruned weight, at 0 bit, costs nothing and the
-        zero padding of the border does not count), plus the bits of the bias for each output."""
+        zero padding of the border does not count), plus the bits of the bias for each output.
+        With ``share_neighbors``, see ``_shared_ebops``.
+
+        That is a layer that computes all its output positions at once. ``parallelization_factor``
+        is, as in HGQ2, how many of them the hardware computes at once: the EBOPs are those of that
+        many average positions. 1 is the exported io_stream kernel, one multiplier bank that every
+        position goes through."""
         shape = (1,) + tuple(shape[1:])
         bits = keras.ops.cast(self._iq.bits_(shape), "float32")
+        if self.share_neighbors:
+            ebops, positions = self._shared_ebops(bits)
+        else:
+            out = self._run_ebops_pass(bits, "bits")
+            ebops, positions = keras.ops.sum(out), int(np.prod(out.shape[1:-1]))
+        if self._bq is not None:
+            bias_bits = self._bq.bits_(keras.ops.shape(self.bias_tensor))
+            ebops = ebops + keras.ops.mean(keras.ops.cast(bias_bits, ebops.dtype)) * float(
+                positions * np.prod(self.bias_tensor.shape)
+            )
+        if self.parallelization_factor > 0:
+            ebops = ebops * (min(self.parallelization_factor, positions) / positions)
+        return ebops
+
+    def _run_ebops_pass(self, bits, kind):
+        """``bits`` through the convolution of the layer alone, without bias nor activation, with
+        the kernels of that pass (see ``_materialize_kernels``)."""
         activation, kwargs = getattr(self, "activation", None), self.kwargs
         if activation is not None:  # the custom-kernel layers have none
             self.activation = keras.activations.linear
-        self._ebops_pass = True
+        self._ebops_pass = kind
         try:
             self._materialize_kernels()  # the bit widths, for the layers whose call does not
-            out = super().call(bits)
+            return super().call(bits)
         finally:
             if activation is not None:
                 self.activation = activation
             self.kwargs, self._ebops_pass = kwargs, False
-        ebops = keras.ops.sum(out)
-        if self._bq is not None:
-            bias_bits = self._bq.bits_(keras.ops.shape(self.bias_tensor))
-            ebops = ebops + keras.ops.mean(keras.ops.cast(bias_bits, ebops.dtype)) * float(
-                np.prod(out.shape)
-            )
-        return ebops
+
+    def _shared_ebops(self, bits):
+        """``(EBOPs without the bias, output positions)`` of a layer whose neighbours share weights.
+
+        The exported kernel first adds the inputs that share a weight, then multiplies their sum
+        once. So, per output position, input channel and shared weight:
+
+        * one multiplication per filter, by a sum of ``log2(1 + sum(2**b - 1))`` bits: what holds
+          the sum of unsigned values of ``b`` bits (``b + log2(n)`` or so for ``n`` equal ones);
+        * the additions of that sum, once for all the filters, at the cost of HGQ2's ``QSum``.
+        """
+        ops = keras.ops
+        source = self._kernel_sources()[0]
+        channels, groups = int(source.shape[-2]), int(np.prod(source.shape[:-2]))
+        # each channel apart, as a batch of one-channel images: (channels, *grid, 1)
+        x = ops.expand_dims(ops.moveaxis(bits[0], -1, 0), -1)
+        stacked = ops.concatenate([ops.power(2.0, x) - 1.0, x, ops.cast(x > 0, x.dtype)], axis=0)
+        out = self._run_ebops_pass(stacked, "taps")
+        positions = int(np.prod(out.shape[1:-1]))
+        levels, total, count = ops.unstack(
+            ops.reshape(out, (3, channels, positions, groups)), 3, axis=0
+        )
+        sum_bits = ops.sum(ops.log2(1.0 + levels), axis=1)  # (channels, groups)
+        adders = ops.sum(total * (1.0 - 1.0 / ops.maximum(count, 1.0)), axis=1)
+        weight_bits = ops.cast(self._kqs[0].bits_(ops.shape(source)), x.dtype)
+        weight_bits = ops.sum(ops.reshape(weight_bits, (groups, channels, -1)), axis=-1)
+        weight_bits = ops.transpose(weight_bits)
+        added = ops.cast(weight_bits > 0, x.dtype)  # a sum that no weight reads is not built
+        return ops.sum(sum_bits * weight_bits) + _ADDER_EBOPS * ops.sum(adders * added), positions
 
     @property
     def ebops(self):
@@ -491,7 +566,10 @@ class _Quantized:
             # serialized: JSON for h5, and from_config(get_config()) / clone_model work
             config[name] = None if conf is None else keras.saving.serialize_keras_object(conf)
         config.update(
-            enable_ebops=self.enable_ebops, beta0=self._beta0, ebops_factor=self.ebops_factor
+            enable_ebops=self.enable_ebops,
+            beta0=self._beta0,
+            ebops_factor=self.ebops_factor,
+            parallelization_factor=self.parallelization_factor,
         )
         return config
 

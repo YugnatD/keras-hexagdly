@@ -106,3 +106,102 @@ def test_bias_wider_than_the_products_does_not_wrap(tmp_path):
         bias_p="ap_fixed<24,12>",
     )
     assert np.abs(out - ref).max() < 0.1, accum
+
+
+def exported(tmp_path, activation, configure, name="prj"):
+    """A hex convolution exported with every type left to ``auto`` but what ``configure`` sets."""
+    register_hex_gather_layers("Vitis")
+    grid = keras.Input((6, 6, 2), name="x")
+    model = keras.Model(grid, hgly.Conv2d(3, 1, activation=activation, name="c")(grid))
+    rng = np.random.default_rng(0)
+    for variable in model.trainable_variables:
+        variable.assign(rng.integers(0, 8, variable.shape) / 8)
+    patched = patch_model_for_hls(model)
+    config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Vitis")
+    configure(config)
+    hls_model = hls4ml.converters.convert_from_keras_model(
+        patched, hls_config=config, io_type="io_stream", backend="Vitis",
+        output_dir=str(tmp_path / name),
+    )  # fmt: skip
+    return model, hls_model
+
+
+def result_types(hls_model):
+    """{layer name: (width, integer bits)} of the results."""
+    types = {
+        layer.name: layer.get_output_variable().type.precision for layer in hls_model.get_layers()
+    }
+    return {name: (precision.width, precision.integer) for name, precision in types.items()}
+
+
+def accum_typedef(hls_model, tmp_path, name="prj"):
+    hls_model.write()
+    parameters = (tmp_path / name / "firmware" / "parameters.h").read_text()
+    return re.findall(r"typedef (ap_[^;]*) accum_t;", parameters)[0]
+
+
+@pytest.mark.parametrize("activation", [None, "relu"])
+def test_a_result_left_to_auto_does_not_wrap(tmp_path, activation):
+    """The result was the model default, fixed<16,6>: every sum above 32 wrapped, silently."""
+    model, hls_model = exported(tmp_path, activation, lambda config: None)
+    hls_model.compile()
+    x = (np.random.default_rng(1).integers(0, 64, (20, 6, 6, 2)) / 8).astype("float32")
+    reference = np.asarray(model.predict(x, verbose=0))
+    assert reference.max() > 32
+    out = hls_model.predict(np.ascontiguousarray(x)).reshape(reference.shape)
+    np.testing.assert_array_equal(out, reference)  # weights and inputs are multiples of 1/8
+
+
+def test_the_inferred_result_type_is_the_accumulator_type(tmp_path):
+    _, hls_model = exported(tmp_path, "relu", lambda config: None)
+    types = result_types(hls_model)
+    # fixed<16,6> weights and input, 14 products: 6 + 6 + 4 integer bits, 10 fractional bits
+    assert types["c_linebuffer"] == types["c_activation"] == (26, 16)
+    assert accum_typedef(hls_model, tmp_path).replace(" ", "") == "ap_fixed<26,16>"
+
+
+def test_a_result_type_that_was_set_is_kept(tmp_path):
+    def configure(config):
+        config["LayerName"]["c_linebuffer"]["Precision"]["result"] = "ap_fixed<20,9>"
+        config["LayerName"]["c_activation"]["Precision"]["result"] = "ap_ufixed<12,8>"
+
+    types = result_types(exported(tmp_path, "relu", configure)[1])
+    assert types["c_linebuffer"] == (20, 9) and types["c_activation"] == (12, 8)
+
+
+def test_an_activation_that_bounds_its_output_keeps_the_default(tmp_path):
+    types = result_types(exported(tmp_path, "tanh", lambda config: None)[1])
+    assert types["c_linebuffer"] == (26, 16) and types["c_activation"] == (16, 6)
+
+
+def test_the_maximum_precision_of_the_model_caps_the_result(tmp_path):
+    def configure(config):
+        config["Model"]["Precision"] = {"default": "fixed<16,6>", "maximum": "fixed<20,10>"}
+
+    assert result_types(exported(tmp_path, None, configure)[1])["c_linebuffer"] == (20, 10)
+
+
+@pytest.mark.parametrize(
+    "value, typedef",
+    [
+        ("ap_fixed<48,24>", "ap_fixed<48,24>"),
+        ("fixed<40,20,RND,SAT>", "ap_fixed<40,20,AP_RND,AP_SAT,0>"),
+    ],
+)
+def test_the_accum_key_of_precision_is_read(tmp_path, value, typedef):
+    """hls4ml's own key was ignored without a word: only AccumPrecision was read."""
+
+    def configure(config):
+        config["LayerName"]["c_linebuffer"]["Precision"]["accum"] = value
+
+    _, hls_model = exported(tmp_path, None, configure)
+    assert accum_typedef(hls_model, tmp_path) == typedef
+
+
+def test_accum_precision_wins_over_the_accum_key(tmp_path):
+    def configure(config):
+        config["LayerName"]["c_linebuffer"]["Precision"]["accum"] = "ap_fixed<48,24>"
+        config["LayerName"]["c_linebuffer"]["AccumPrecision"] = "ap_fixed<30,18>"
+
+    _, hls_model = exported(tmp_path, None, configure)
+    assert accum_typedef(hls_model, tmp_path) == "ap_fixed<30,18>"

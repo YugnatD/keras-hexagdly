@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 
 import keras
 import numpy as np
@@ -1677,3 +1678,125 @@ def test_patch_explains_the_standalone_quantizers_when_hls4ml_lacks_the_bit_exac
     with pytest.raises(ValueError, match="bit-exact precision flow"):
         patch_model_for_hls(kept)
     patch_model_for_hls(hgly.freeze(model, activation_quantizers="types")[0])
+
+
+# ---- EBOPs of one output position, of shared weights, and of a layer that cannot count them ----
+
+
+def ebops_after_a_call(layer, shape=(1, H, W, C)):
+    layer(np.zeros(shape, "float32"), training=True)
+    return float(np_(layer.ebops))
+
+
+@pytest.mark.parametrize("strides", [1, 2])
+@pytest.mark.parametrize("bias", [True, False])
+def test_parallelization_factor_counts_that_many_average_positions(bias, strides):
+    kw = dict(kernel_size=1, strides=strides, kq_conf=fixed(6, 1), iq_conf=act(2, 3))
+    kw.update(bq_conf=fixed(5, 1) if bias else None, use_bias=bias)
+    everything = hgly.QConv2d(4, **kw)
+    total = ebops_after_a_call(everything)
+    positions = int(np.prod(everything.compute_output_shape((1, H, W, C))[1:3]))
+    for factor, share in ((1, 1 / positions), (3, 3 / positions), (10**6, 1.0), (-1, 1.0)):
+        got = ebops_after_a_call(hgly.QConv2d(4, parallelization_factor=factor, **kw))
+        assert got == pytest.approx(total * share, abs=1)
+
+
+def test_the_positions_of_a_3d_layer_include_its_frames():
+    kw = dict(kernel_size=(3, 0), strides=(2, 1), kq_conf=fixed(6, 1), iq_conf=act(2, 3))
+    shape = (1, 9, H, W, C)
+    total = ebops_after_a_call(hgly.QConv3d(4, **kw), shape)
+    one = ebops_after_a_call(hgly.QConv3d(4, parallelization_factor=1, **kw), shape)
+    assert one == pytest.approx(total / (4 * H * W), abs=1)  # 9 frames, 3 deep, every 2nd: 4
+
+
+def test_parallelization_factor_is_checked_saved_and_dropped_by_freeze():
+    kw = dict(kernel_size=1, kq_conf=fixed(6, 1), iq_conf=act(2, 3))
+    for wrong in (0.5, True):
+        with pytest.raises(ValueError, match="parallelization_factor"):
+            hgly.QConv2d(4, parallelization_factor=wrong, **kw)
+    layer = hgly.QConv2d(4, parallelization_factor=1, **kw)
+    config = layer.get_config()
+    assert hgly.QConv2d.from_config(config).parallelization_factor == 1
+    config = {k: v for k, v in config.items() if k != "parallelization_factor"}  # an older model
+    assert hgly.QConv2d.from_config(config).parallelization_factor == -1
+    inp = keras.Input((H, W, C))
+    frozen, _ = hgly.freeze(keras.Model(inp, layer(inp)))
+    assert not hasattr(frozen.layers[-1], "parallelization_factor")
+
+
+def test_shared_weights_cost_one_multiplication_per_sum_of_neighbours():
+    """The exported kernel adds the cells of a ring, then multiplies once: an interior pixel costs
+    one product of 5 bits, one of 5 + log2(6) or so, and the additions of the ring."""
+    kw = dict(kernel_size=1, kq_conf=fixed(6, 1), iq_conf=act(2, 3), use_bias=False)
+    layer = hgly.QConv2d(4, share_neighbors="ring", **kw)
+    got = ebops_after_a_call(layer)
+    b_in = float(np_(layer._iq.bits_((1, H, W, C))).max())
+    b_w = float(np_(layer._kqs[0].bits_(tuple(layer.ring_weights.shape))).max())
+    expected = 0.0
+    neighbours = [
+        valid
+        for r in range(H)
+        for c in range(W)
+        for valid in [
+            sum(
+                0 <= r + dr < H and 0 <= c + dc < W
+                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                + [(1 if c % 2 else -1, -1), (1 if c % 2 else -1, 1)]
+            )
+        ]
+    ]
+    for n in neighbours:
+        product = (b_in + np.log2(1 + n * (2**b_in - 1))) * b_w * 4
+        expected += C * (product + 0.65 * (n - 1) * b_in)
+    assert got == pytest.approx(expected, rel=1e-5)
+    assert got < 0.6 * ebops_after_a_call(hgly.QConv2d(4, **kw))
+
+
+def test_a_shared_weight_alone_in_its_group_costs_what_an_unshared_one_does():
+    kw = dict(kernel_size=0, kq_conf=fixed(6, 1), iq_conf=act(2, 3), use_bias=False)
+    shared = ebops_after_a_call(hgly.QConv2d(4, share_neighbors="ring", **kw))
+    assert shared == pytest.approx(ebops_after_a_call(hgly.QConv2d(4, **kw)), abs=1)
+
+
+def test_a_pruned_ring_costs_nothing():
+    layer = hgly.QConv2d(
+        4, kernel_size=1, share_neighbors="ring", use_bias=False, iq_conf=act(2, 3),
+        kq_conf=QuantizerConfig("kbi", "weight", k0=1, b0=6, i0=1, homogeneous_axis=()),
+    )  # fmt: skip
+    layer(np.zeros((1, H, W, C), "float32"))
+    bits = next(w for w in layer._kqs[0].weights if w.name.split("/")[-1] in ("b", "_b"))
+    value = np.array(np_(bits))
+    value[1] = 0
+    bits.assign(value)
+    only_centre = hgly.QConv2d(
+        4, kernel_size=0, kq_conf=fixed(6, 1), iq_conf=act(2, 3), use_bias=False
+    )
+    assert ebops_after_a_call(layer) == pytest.approx(ebops_after_a_call(only_centre), abs=1)
+
+
+@pytest.mark.parametrize("factor", [-1, 1])
+def test_the_ebops_of_shared_weights_train_the_bit_widths(factor):
+    trained = QuantizerConfig("kbi", "weight", k0=1, b0=6, i0=1)
+    layer = hgly.QConv2d(
+        4, kernel_size=1, share_neighbors="ring", kq_conf=trained, iq_conf=act(2, 3),
+        beta0=1e-2 if factor == -1 else 1.0, use_bias=False, parallelization_factor=factor,
+    )  # fmt: skip
+    inp = keras.Input((H, W, C))
+    model = keras.Model(inp, layer(inp))
+    model.compile(keras.optimizers.Adam(5e-2), "mse")
+    free = hgq_sugar.FreeEBOPs()
+    zeros = np.zeros((len(X), H, W, 4), "float32")
+    history = model.fit(X, zeros, epochs=30, batch_size=2, verbose=0, callbacks=[free])
+    assert history.history["ebops"][-1] < history.history["ebops"][0] / 1.5
+
+
+def test_a_layer_whose_ebops_cannot_be_counted_says_so():
+    with pytest.warns(UserWarning, match="'silent' has no input quantizer") as caught:
+        layer = hgly.QConv2d(4, kernel_size=1, oq_conf=act(2, 3), name="silent")
+    assert caught[0].filename == __file__
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        hgly.QConv2d(4, kernel_size=1, iq_conf=act(2, 3))
+        hgly.QConv2d(4, kernel_size=1, enable_ebops=False)
+        hgly.QMaxPool2d(2)  # no weights, nothing to count
+        hgly.QConv2d.from_config(layer.get_config())  # said once, not again at each copy
