@@ -39,42 +39,42 @@ def node(
 
 
 def test_input_integer_bits_are_added_to_the_sum_growth():
-    # 112 terms -> 7 bits for the sum; the input <18,7> brings 7 more integer bits
+    # 112 terms -> 7 bits for the sum; the input <18,7> brings 7 more integer bits, the bias a carry
     accum = _accum_type_str(node(FixedPrecisionType(16, 3), FixedPrecisionType(18, 7)), 112)
-    assert accum == "ap_fixed<30, 17>"
+    assert accum == "ap_fixed<31, 18>"
 
 
 def test_a_larger_input_gives_a_wider_accumulator():
     narrow = node(FixedPrecisionType(16, 3), FixedPrecisionType(10, 2))
     wide = node(FixedPrecisionType(16, 3), FixedPrecisionType(20, 11))
-    assert _accum_type_str(wide, 56) == "ap_fixed<33, 20>"
-    assert _accum_type_str(narrow, 56) == "ap_fixed<24, 11>"
+    assert _accum_type_str(wide, 56) == "ap_fixed<34, 21>"
+    assert _accum_type_str(narrow, 56) == "ap_fixed<25, 12>"
 
 
 def test_integer_and_unsigned_input_types():
     integer_input = node(FixedPrecisionType(16, 3), IntegerPrecisionType(8, signed=False))
-    assert _accum_type_str(integer_input, 7) == "ap_fixed<27, 14>"
+    assert _accum_type_str(integer_input, 7) == "ap_fixed<28, 15>"
     # unsigned weights on signed data: the sums can be negative, the accumulator is signed
     unsigned_weights = node(FixedPrecisionType(16, 3, signed=False), FixedPrecisionType(8, 4))
-    assert _accum_type_str(unsigned_weights, 8) == "ap_fixed<23, 10>"
+    assert _accum_type_str(unsigned_weights, 8) == "ap_fixed<24, 11>"
 
 
 def test_the_accumulator_is_unsigned_only_when_every_operand_is():
     weights = FixedPrecisionType(16, 3, signed=False)
     data = FixedPrecisionType(8, 4, signed=False)
     all_unsigned = node(weights, data, FixedPrecisionType(16, 3, signed=False))
-    assert _accum_type_str(all_unsigned, 8) == "ap_ufixed<23, 10>"
+    assert _accum_type_str(all_unsigned, 8) == "ap_ufixed<24, 11>"
     no_bias = node(weights, data, FixedPrecisionType(16, 3), bias=0.0)  # a zero bias has no sign
     assert _accum_type_str(no_bias, 8) == "ap_ufixed<23, 10>"
     # a signed bias: signed, with a sign bit on top of the unsigned range of the products
     signed_bias = node(weights, data, FixedPrecisionType(16, 3))
-    assert _accum_type_str(signed_bias, 8) == "ap_fixed<24, 11>"
+    assert _accum_type_str(signed_bias, 8) == "ap_fixed<25, 12>"
     # an input type that cannot be read is taken as signed
-    assert _accum_type_str(node(weights), 8) == "ap_fixed<20, 7>"
+    assert _accum_type_str(node(weights), 8) == "ap_fixed<21, 8>"
 
 
 def test_unreadable_input_type_falls_back_to_the_weight_growth():
-    assert _accum_type_str(node(FixedPrecisionType(16, 3)), 112) == "ap_fixed<23, 10>"
+    assert _accum_type_str(node(FixedPrecisionType(16, 3)), 112) == "ap_fixed<24, 11>"
 
 
 def test_non_fixed_weight_type_keeps_the_old_fallback():
@@ -84,18 +84,18 @@ def test_non_fixed_weight_type_keeps_the_old_fallback():
 def test_finer_input_fraction_is_kept():
     # weights <8,3> have 5 fractional bits, the input <18,2> has 16: the data must not be cut to 5
     finer = node(FixedPrecisionType(8, 3), FixedPrecisionType(18, 2))
-    assert _accum_type_str(finer, 7) == "ap_fixed<24, 8>"
+    assert _accum_type_str(finer, 7) == "ap_fixed<25, 9>"
     # a coarser input does not shrink the weights' fractional bits
     coarser = node(FixedPrecisionType(16, 3), FixedPrecisionType(6, 4))
-    assert _accum_type_str(coarser, 7) == "ap_fixed<23, 10>"
+    assert _accum_type_str(coarser, 7) == "ap_fixed<24, 11>"
 
 
 def test_wide_bias_widens_the_integer_part():
-    # products need 3 + 2 + 3 = 8 integer bits, the bias 12: the accumulator is seeded with it
+    # products need 3 + 2 + 3 = 8 integer bits, the bias 12 (it starts the sum), the carry one more
     wide_bias = node(
         FixedPrecisionType(16, 3), FixedPrecisionType(4, 2), FixedPrecisionType(24, 12)
     )
-    assert _accum_type_str(wide_bias, 7) == "ap_fixed<25, 12>"
+    assert _accum_type_str(wide_bias, 7) == "ap_fixed<26, 13>"
 
 
 # ---- ExactAccumulator / AccumPrecision ----
@@ -103,8 +103,8 @@ WEIGHTS, INPUT = FixedPrecisionType(16, 3), FixedPrecisionType(10, 2)  # 13 and 
 
 
 def test_by_default_the_accumulator_keeps_the_fractional_bits_of_the_finer_operand():
-    assert _accum_type_str(node(WEIGHTS, INPUT), 56) == "ap_fixed<24, 11>"  # 13 fractional
-    assert _accum_type_str(node(WEIGHTS, INPUT, model={}, layer={}), 56) == "ap_fixed<24, 11>"
+    assert _accum_type_str(node(WEIGHTS, INPUT), 56) == "ap_fixed<25, 12>"  # 13 fractional
+    assert _accum_type_str(node(WEIGHTS, INPUT, model={}, layer={}), 56) == "ap_fixed<25, 12>"
 
 
 def test_exact_accumulator_keeps_every_bit_of_the_product():
@@ -118,7 +118,7 @@ def test_exact_accumulator_can_be_set_on_one_layer_and_that_wins_over_the_model(
     off_layer = node(
         WEIGHTS, INPUT, model={"ExactAccumulator": True}, layer={"ExactAccumulator": False}
     )
-    assert _accum_type_str(off_layer, 56) == "ap_fixed<24, 11>"
+    assert _accum_type_str(off_layer, 56) == "ap_fixed<25, 12>"
 
 
 def test_accum_precision_wins_over_exact_accumulator():
@@ -142,14 +142,15 @@ def test_exact_accumulator_keeps_the_fractional_bits_of_a_finer_bias():
     exact = node(WEIGHTS, INPUT, fine_bias, model={"ExactAccumulator": True})
     assert _accum_type_str(exact, 56) == "ap_fixed<38, 12>"  # 26 fractional, max(11, 4) + 1 integer
     default = node(WEIGHTS, INPUT, fine_bias)
-    assert _accum_type_str(default, 56) == "ap_fixed<24, 11>"  # unchanged: the bias is truncated
+    assert _accum_type_str(default, 56) == "ap_fixed<25, 12>"  # unchanged: the bias is truncated
 
 
-def test_the_default_accumulator_has_no_carry_bit():
-    """Existing exports must not change: the carry bit belongs to the exact accumulator only."""
-    assert _accum_type_str(node(WEIGHTS, INPUT, model={"ExactAccumulator": False}), 56) == (
-        "ap_fixed<24, 11>"
-    )
+def test_the_carry_of_a_bias_is_in_the_default_accumulator_too():
+    """1.96875 * 7.96875 + 1.96875 = 17.66 came out as -14.34: the products fill the type, and the
+    bias wrapped it around. hls4ml's own convolutions have this bit."""
+    weights, data = FixedPrecisionType(8, 2), FixedPrecisionType(8, 3, signed=False)
+    assert _accum_type_str(node(weights, data), 1) == "ap_fixed<12, 6>"
+    assert _accum_type_str(node(weights, data, bias=0.0), 1) == "ap_fixed<11, 5>"  # nothing to add
 
 
 def test_a_bias_of_zeros_does_not_widen_the_exact_accumulator():
@@ -199,9 +200,9 @@ def test_an_unsigned_bias_gets_a_sign_bit_in_a_signed_accumulator():
     """A bias of 12 typed ap_ufixed<8,4> in an ap_fixed<12,4> accumulator came out as -4."""
     weights, data = FixedPrecisionType(8, 1), FixedPrecisionType(8, 0, signed=False)
     unsigned_bias = node(weights, data, FixedPrecisionType(8, 4, signed=False))
-    assert _accum_type_str(unsigned_bias, 1) == "ap_fixed<13, 5>"
+    assert _accum_type_str(unsigned_bias, 1) == "ap_fixed<14, 6>"
     signed_bias = node(weights, data, FixedPrecisionType(8, 4))
-    assert _accum_type_str(signed_bias, 1) == "ap_fixed<12, 4>"
+    assert _accum_type_str(signed_bias, 1) == "ap_fixed<13, 5>"
 
 
 def test_the_hex_options_fall_back_from_the_layer_to_the_model_section():

@@ -599,7 +599,7 @@ PartitionLoop:
         // (the gather of the last partitions reads the next frame), while C simulation passes. The
         // co-simulation of a convolution and a Dense layer over a few events shows it.
         #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
-        if (AHEAD == 0) {
+        if (AHEAD == 0 && it < CONFIG_T::n_partitions) {
             hex_lb_gather<CONFIG_T, data_T>(
                 input, it, window, taps, std::integral_constant<bool, CONFIG_T::shift_window>());
         }

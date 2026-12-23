@@ -56,11 +56,12 @@ def act_conf(ints, fracs, k=1):
 
 
 def simulate(
-    tmp_path, *, iq, oq, accum, kq=None, bq=None, channels=C, kernel_size=1, x=None, prepare=None
-):
+    tmp_path, *, iq, oq, accum, kq=None, bq=None, channels=C, kernel_size=1, x=None, prepare=None,
+    input_type=None,
+):  # fmt: skip
     """(C simulation, Keras QAT model) outputs, and the accumulator type that was generated.
 
-    ``prepare(layer)`` may set the weights, ``x`` the input data."""
+    ``prepare(layer)`` may set the weights, ``x`` the input data and ``input_type`` its type."""
     register_hex_gather_layers("Vitis")
     if x is None:
         x = np.random.default_rng(0).normal(0, 1.5, (6, H, W, channels)).astype("float32")
@@ -106,6 +107,8 @@ def simulate(
         }
         if oq is not None:
             config["LayerName"]["hexq_activation"]["Precision"] = {"result": types["result"]}
+    if input_type is not None:
+        config["LayerName"]["x"]["Precision"] = {"result": input_type}
     hls_model = hls4ml.converters.convert_from_keras_model(
         patched,
         hls_config=config,
@@ -157,6 +160,17 @@ def test_the_exact_accumulator_switch_gives_the_same_accumulator_and_the_same_bi
         tmp_path, iq=act_conf(2, 3), oq=act_conf(3, 2, k=0), accum="model"
     )
     assert generated.replace(" ", "") == types["accum"]
+    np.testing.assert_array_equal(simulated, reference)
+
+
+def test_a_layer_without_an_input_quantizer_gets_an_exact_accumulator(tmp_path):
+    """Its input type is not its own, so ``freeze`` has no accumulator to give: the default one was
+    used without a word, and dropped the low bits of the products."""
+    x = (np.random.default_rng(0).integers(-16, 16, (6, H, W, C)) / 8).astype("float32")
+    simulated, reference, _, types = simulate(
+        tmp_path, iq=None, oq=act_conf(3, 2, k=0), accum="layer", x=x, input_type="ap_fixed<6,3>"
+    )
+    assert "accum" not in types
     np.testing.assert_array_equal(simulated, reference)
 
 

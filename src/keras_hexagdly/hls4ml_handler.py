@@ -54,7 +54,7 @@ def _choose_parallelization(node, n_out):
     'dataflow' — exactly as with stock hls4ml conv layers.
     """
     style = getattr(node.model.config, "pipeline_style", None)
-    pf = node.model.config.get_layer_config_value(node, "ParallelizationFactor", 1)
+    pf = _layer_option(node, "ParallelizationFactor", 1)
     try:
         pf = int(pf)
     except (TypeError, ValueError):
@@ -253,8 +253,9 @@ def _bias_fraction_bits(node):
 
 
 def _layer_option(node, key, default=None):
-    """A key of the hex layers' own (``Dataflow``, ``AccumPrecision``, ``ExactAccumulator``), read
-    from the layer's ``LayerName`` entry, else its ``LayerType`` entry, else ``Model``.
+    """A key of the hex layers' own (``Dataflow``, ``AccumPrecision``, ``ExactAccumulator``) or
+    ``ParallelizationFactor``, read from the layer's ``LayerName`` entry, else its ``LayerType``
+    entry, else ``Model``.
 
     hls4ml's ``get_layer_config_value`` stops at the first section that has an entry for the
     layer, and ``config_from_keras_model(granularity="name")`` gives every layer a ``LayerName``
@@ -283,7 +284,18 @@ def _accum_override(node):
     model (stand-alone calls) have none.
     """
     value = _layer_option(node, "AccumPrecision")
-    return str(value) if value else _precision_accum(node)
+    return _definition_cpp(value, node.model.config) if value else _precision_accum(node)
+
+
+def _definition_cpp(precision, config):
+    """The C++ type of a precision given as ``ap_fixed<16,6>``, in hls4ml's own spelling
+    (``fixed<16,6>``, ``ufixed<8,0,RND,SAT>``...) or as a type object."""
+    if str(precision).startswith("ap_"):
+        return str(precision)
+    from hls4ml.backends.fpga.fpga_types import APTypeConverter
+
+    precision = config.backend.convert_precision_string(precision)
+    return APTypeConverter().convert(precision).definition_cpp()
 
 
 def _precision_accum(node):
@@ -303,13 +315,7 @@ def _precision_accum(node):
         value = (getattr(config, table, None) or {}).get(key)
         if value is None or str(value).lower() == "auto":
             continue
-        if str(value).startswith("ap_"):
-            return str(value)
-        # hls4ml's own spelling (fixed<16,6>, ufixed<8,0,RND,SAT>...) or a type object
-        from hls4ml.backends.fpga.fpga_types import APTypeConverter
-
-        precision = config.backend.convert_precision_string(value)
-        return APTypeConverter().convert(precision).definition_cpp()
+        return _definition_cpp(value, config)
     return None
 
 
@@ -353,7 +359,8 @@ def _accum_type_str(node, n_terms):
     * sign: signed unless the weights, the input and the (non-zero) bias are all unsigned;
     * integer bits: those of the weights, plus those of the input (a product of a weight below 4
       and an activation up to 800 reaches 3200, whatever the weight type says), plus
-      ceil(log2(n_terms)) for the sum -- or those of the bias if it is wider than that;
+      ceil(log2(n_terms)) for the sum -- or those of the bias if it is wider than that, and one
+      more for the carry when a non-zero bias is added;
     * fractional bits: the finer of the weights and the input (the product has the sum of the
       two; what is beyond the finer one is dropped when it enters the accumulator).
 
@@ -371,8 +378,7 @@ def _accum_type_str(node, n_terms):
 
     * ``ExactAccumulator`` (``config["Model"]`` for the whole model, or one layer): the fractional
       bits are those of the exact product, ``f_weight + f_input`` (or the bias's, if finer), so
-      nothing is dropped, and the integer bits get the carry of the bias addition. It costs
-      accumulator width, hence logic;
+      nothing is dropped. It costs accumulator width, hence logic;
     * ``AccumPrecision`` (a layer), or ``accum`` in its ``Precision``: the type itself, which
       replaces all of this (see ``QConv2d.accum_type`` for the exact one).
     """
@@ -410,7 +416,10 @@ def _accum_type_str(node, n_terms):
         accum_integer = max(products_integer, bias_integer) + 1
         accum_fraction = max((width - integer) + input_fraction, _bias_fraction_bits(node))
     else:
-        accum_integer = max(products_integer, bias_integer)
+        # a carry for the addition of the bias, as in hls4ml's own convolutions: the sum of two
+        # values that fill the type wrapped around without it
+        carry = 0 if bias_precision is None else 1
+        accum_integer = max(products_integer, bias_integer) + carry
         accum_fraction = max(width - integer, input_fraction)
     u = "" if signed else "u"
     return f"ap_{u}fixed<{accum_integer + accum_fraction}, {accum_integer}>"
@@ -627,6 +636,7 @@ class HHexConvLineBuffer(Layer):
     ]
 
     def initialize(self):
+        _require_registered_backend(self)
         # (H, W, C) like hls4ml's own convolutions: io_stream packs C per token (depth H * W), and
         # the layers after this one (a pooling, HGQ2's quantizers) read the image shape from it.
         a = self.attributes
@@ -841,6 +851,7 @@ class HHexPoolLineBuffer(Layer):
     ]
 
     def initialize(self):
+        _require_registered_backend(self)
         a = self.attributes
         self.add_output_variable(
             shape=_grid_shape(a.get("n_frames", 1), a["out_height"], a["out_width"], a["n_chan"])
@@ -998,6 +1009,7 @@ class _HHexDepth(Layer):
     _stacks = True  # output channels: depth_size * n_chan (stack) or n_chan (pool)
 
     def initialize(self):
+        _require_registered_backend(self)
         a = self.attributes
         n_out = a["n_chan"] * (a["depth_size"] if self._stacks else 1)
         self.add_output_variable(shape=[a["n_depth_out"], a["in_height"], a["in_width"], n_out])
@@ -1681,7 +1693,7 @@ def _register_pipeline_style():
             return True
         for node in model.get_layers():
             if node.class_name == "HHexConvLineBuffer":
-                factor = model.config.get_layer_config_value(node, "ParallelizationFactor", 1)
+                factor = _layer_option(node, "ParallelizationFactor", 1)
                 if int(factor) < _n_output_pixels(node):
                     set_style(model, "dataflow")
                     return True
@@ -1809,6 +1821,21 @@ def _register_quantizer_merge():
     flow.insert(position, name)
 
 
+def _require_registered_backend(node):
+    """Stop the conversion for a backend that does not know the hex layers.
+
+    hls4ml skips a layer without a function template: the layer was missing from the firmware,
+    which compiled, and its output was whatever the memory held.
+    """
+    name = getattr(getattr(node.model.config, "backend", None), "name", None)
+    if name is not None and name not in _registered_backends:
+        raise ValueError(
+            f"{node.name}: the hexagonal layers are not registered with the hls4ml backend "
+            f"{name!r}. They can be exported with Vitis, Vivado and VivadoAccelerator (call "
+            "register_hex_gather_layers() before the conversion)."
+        )
+
+
 def register_hex_gather_layers(backend_name=None):
     """Register the line-buffer hex layers with hls4ml.
 
@@ -1821,7 +1848,9 @@ def register_hex_gather_layers(backend_name=None):
     run, and the kernel sources to each, since a backend only copies its own (without them, the
     conversion fails at compile time on a missing ``nnet_hex_conv_linebuffer.h``). The function
     calls go to ``"Vitis"`` as well: ``MultiModelGraph`` renames the input of each sub-graph, then
-    applies the Vitis templates only. Any other name gets the templates and the sources itself.
+    applies the Vitis templates only. Another name must be that of a backend derived from hls4ml's
+    ``VivadoBackend``, and gets the templates and the sources itself; the kernels do not compile
+    with the others (Quartus, oneAPI, Catapult, Libero), which are refused.
     """
     global _registered
     if not _registered:
@@ -1856,12 +1885,18 @@ def register_hex_gather_layers(backend_name=None):
             if strict:
                 raise
             continue  # only the backends this hls4ml has
+        if not isinstance(backend, hls4ml.backends.VivadoBackend):
+            raise ValueError(
+                f"The hexagonal layers cannot be exported with the hls4ml backend {name!r}: their "
+                "kernels are written for Vivado HLS and Vitis HLS. Use backend='Vitis', 'Vivado' "
+                "or 'VivadoAccelerator'."
+            )
         _register_sources(backend)
         if name == template_name:
             _register_templates(backend, _CONFIG_TEMPLATES + _FUNCTION_TEMPLATES)
         elif name == "Vitis":
             _register_templates(backend, _FUNCTION_TEMPLATES)
-        _registered_backends.add(name)
+        _registered_backends.add(backend.name)
 
 
 _CONFIG_TEMPLATES = (

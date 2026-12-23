@@ -7,10 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [0.7.3] - 2026-12-23
 
-Faster on PyTorch, right EBOPs and accumulators for the FPGA export, and `io_parallel`. **Two results
-change without a change of code**: the EBOPs of the quantized layers with `share_neighbors` are lower, so a `beta` or a
-target tuned on them has to be set again, and the results of the exported convolutions left to `auto` are wider (see
-Fixed).
+Faster on PyTorch, right EBOPs and accumulators for the FPGA export, and `io_parallel`. **Three results
+change without a change of code** (see Fixed):
+
+- the EBOPs of the quantized layers with `share_neighbors` are lower, so a `beta` or a target tuned on them has to be
+  set again;
+- the accumulator of an exported convolution with a bias has one more bit, and its result has the type of the
+  accumulator when it is left to `auto`;
+- on TensorFlow, a layer with `share_neighbors` trains with smaller steps under Adam and the other adaptive optimizers.
 
 ### Added
 
@@ -41,6 +45,29 @@ Fixed).
 
 ### Fixed
 
+- **On TensorFlow, a layer with `share_neighbors` trained with steps that were too large** under an adaptive optimizer
+  (Adam, RMSprop...) or with `clipvalue`. Each use of a shared weight reached the optimizer as a separate gradient:
+  with Adam, the first step of a weight used by 6 cells was 2.4 times the learning rate, and 3.4 times for 12 cells.
+  Now it is the learning rate, as with JAX and PyTorch, whose results do not change. `clipnorm` measured another norm.
+  Plain SGD was right, and so were the quantized layers.
+- **On PyTorch, a model with several trainable `*_CustomKernel` layers did not train right**: their weights had the same
+  names, so `fit` reset the gradients of the last layer only, and those of the others added up from batch to batch.
+  With any backend, such a model could not be saved as `.h5` after training. The names are now unique; files saved by
+  earlier versions still load.
+- **hls4ml export: a bias could make the sum of a convolution wrap around.** The accumulator had no bit for the carry of
+  its addition: with one weight and a bias of 1.96875 and an input of 7.96875, the export gave -14.34 instead of 17.66,
+  without a message. The accumulator of a layer whose bias is not all zeros now has one more integer bit, as in hls4ml's
+  own convolutions, **so these exports change**, and use slightly more logic. Set `AccumPrecision` to choose the type.
+- **The quick start of `guides/hls4ml.md` could give wrong outputs**: `config_from_keras_model` was called without
+  `backend="Vitis"`, and hls4ml then sums the products of its own `Dense` and `Conv2D` in `fixed<16,6>`, where they wrap
+  around. The guides are corrected, and `check_hls_config` warns about such a config.
+- **hls4ml export with a backend that does not know the hexagonal layers**: hls4ml left them out of the firmware, which
+  compiled and returned random values. The conversion now stops. `register_hex_gather_layers` refuses the backends that
+  cannot compile the kernels (Quartus, oneAPI, Catapult, Libero).
+- **`load_torch_state_dict` put the weights of a `Dense` in the wrong order, without a message, when the model already
+  permuted the features before the `Flatten`** (`Permute((3, 1, 2))`, `keras.ops.transpose`, `Reshape`...), or flattened
+  the output of a `Dense` applied to a sequence. These layers are now followed back to the convolution, in nested models
+  too, with a warning when the order cannot be PyTorch's.
 - **The EBOPs of a layer with `share_neighbors` were 2.7 to 4.2 times too high** (one and two rings, 16
   filters). They counted a multiplication per neighbour; the exported kernel adds the inputs that share a
   weight and multiplies once. **The EBOPs of these layers, hence `beta * EBOPs`, are lower than before**:
@@ -54,9 +81,9 @@ Fixed).
   ["maximum"]` when it is set, and a ReLU right after the convolution (its `activation="relu"`) has the type
   of the convolution. A result type set in the config is kept, and the HGQ2 bit-exact flow is not
   concerned. **Exports that relied on the default get wider streams, hence more logic**, and the widths add up from
-  one layer to the next: 41, 59, then 91 bits in the float design of the QAT notebook (`ap_fixed<24,12>`),
-  with 368,000 LUT instead of 54,000. Set `result` in the `Precision` of the layers to choose the width, as
-  the notebook now does; `check_hls_config` warns about it.
+  one layer to the next: 42, 61, then 93 bits in the float design of the QAT notebook (`ap_fixed<24,12>`);
+  with almost the same widths, it took 368,000 LUT instead of 54,000. Set `result` in the `Precision` of the
+  layers to choose the width, as the notebook now does; `check_hls_config` warns about it.
   A ReLU that does not directly follow the hex convolution (after a batch normalization...) still gets the
   model default from hls4ml, as it does after a `Conv2D`: set its `result` too.
 - **hls4ml export: `Precision["accum"]` of a hex convolution was ignored silently**; only `AccumPrecision`
@@ -86,6 +113,21 @@ Fixed).
   apart (key `layer_trainable`, written only for a frozen layer, which earlier versions cannot read).
 - `patch_model_for_hls` names the raw operations (`a + b`, `keras.ops.*`) of a model it refuses and the
   layers to use instead; the error spoke of a shared layer or of another model.
+- **`BetaPID` stopped with an error on a model that has a layer without EBOPs** (a pooling, `enable_ebops=False`), and the
+  gains of its example in `guides/quantization.md` were too small to have an effect. The new ones are measured.
+- **`freeze` on a model in half precision** (`mixed_float16`, `mixed_bfloat16`) gave weights that could differ by one
+  quantization step from those of the quantized model, hence other outputs.
+- `freeze` and `patch_model_for_hls` refuse a quantized layer inside a wrapper (`TimeDistributed`...), and name it. They
+  used to leave it as it was.
+- A kernel quantizer of type `"dummy"` (weights left in float) no longer fails on PyTorch.
+- hls4ml export, smaller corrections: `AccumPrecision` accepts the spelling of hls4ml (`fixed<60,36>`);
+  `ParallelizationFactor` is read from the `Model` section too; `apply_quantized_types` gives an exact accumulator to
+  a layer without `iq_conf`; the `io_parallel` kernel with a stride no longer reads one row past its table (the value was
+  not used); `check_hls_config` no longer recommends a `ReuseFactor` that does not help for more than 512 filters.
+- A bias of the wrong length given to a `*_CustomKernel` layer is refused. JAX and TensorFlow applied a
+  bias of one value to every channel.
+- `AvgPool2d` accepts integer inputs: the sum of `uint8` values wrapped around.
+- `MaxPool3d(size, stride, "same")` raises: the third argument was taken for the name of the layer.
 - `share_neighbors="diag"` and `"sym"` accept `kernel_size=0` (one weight), as `"ring"` did.
 - **`pip install keras-hexagdly[qat]` gave an HGQ2 that cannot be imported**, on Python 3.11 and later since
   Keras 3.16 (December 2026): HGQ2 0.2.0 fails with it. The extra now requires `keras<3.16`. The plain layers have no
@@ -103,7 +145,8 @@ Fixed).
   decomposition cost about twenty dispatched operations per layer, most of its time. There a convolution
   is now two dense ones, one per parity of the output columns (`_torch_conv.py`). The weights, their names
   and saved models are unchanged; the outputs are the same up to the rounding of the sums (1e-11 in
-  float64). JAX, TensorFlow and the pooling layers are unchanged.
+  float64). A NaN or an infinity in the input spreads a little further than the hexagon: 9 outputs instead of 7 with one
+  ring, since the dense kernels multiply the cells outside it by zero. JAX, TensorFlow and the pooling layers are unchanged.
 - The README is shorter: the details moved to `guides/quantization.md` and `guides/hls4ml.md`. Its links and images are
   absolute, so they work on PyPI too.
 

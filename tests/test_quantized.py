@@ -1489,6 +1489,12 @@ def test_ebops_factor_scales_the_reported_ebops_and_the_loss():
     _fit_one_step(a, X)
     _fit_one_step(b, X)
     assert float(np_(b.ebops)) == 3.0 * float(np_(a.ebops))
+    loss = []
+    for factor in (1.0, 3.0):
+        layer = hgly.QConv2d(4, ebops_factor=factor, beta0=1e-3, **base)
+        layer(X, training=True)
+        loss.append(float(sum(np_(term) for term in layer.losses)))
+    assert loss[0] > 0 and loss[1] == pytest.approx(3.0 * loss[0], rel=1e-5)
 
 
 def test_enable_ebops_false_survives_get_config_and_clone():
@@ -1657,7 +1663,7 @@ def test_a_negative_beta_is_refused():
 def test_half_precision_on_tensorflow_is_explained():
     keras.config.set_dtype_policy("mixed_float16")
     try:
-        with pytest.raises(ValueError, match="do not support half precision"):
+        with pytest.raises(ValueError, match="only compute in float32"):
             hgly.QConv2d(4, kernel_size=1, kq_conf=fixed(6, 1))
     finally:
         keras.config.set_dtype_policy("float32")
@@ -1800,3 +1806,184 @@ def test_a_layer_whose_ebops_cannot_be_counted_says_so():
         hgly.QConv2d(4, kernel_size=1, enable_ebops=False)
         hgly.QMaxPool2d(2)  # no weights, nothing to count
         hgly.QConv2d.from_config(layer.get_config())  # said once, not again at each copy
+
+
+# ---- the EBOPs against a count in plain loops, with a bit width drawn for every element ----
+
+
+def random_bits(quantizer, shape, rng):
+    """Give every element of a built quantizer its own number of fractional bits, then read the
+    widths as HGQ2 counts them."""
+    variable = next(w for w in quantizer.weights if w.name.split("/")[-1].strip("_") in ("f", "b"))
+    assert int(np.prod(variable.shape)) == int(np.prod(shape))  # one width per element
+    variable.assign(rng.integers(0, 6, variable.shape).astype("float32"))
+    bits = np.asarray(np_(quantizer.bits_(tuple(shape))), dtype=float)
+    assert bits.std() > 0
+    return bits
+
+
+def hexagon(row, column, rings):
+    """``(sub-kernel, row in it, column in it, input row, input column, ring)`` of the cells around
+    an input cell, from the distances on the lattice: odd columns are half a cell lower."""
+    for i in range(rings + 1):
+        for side, shift in enumerate((-i, i) if i else (0,)):
+            c = column + shift
+            place = 0
+            for r in range(row - 2 * rings - 1, row + 2 * rings + 2):
+                dr = (r - (c - c % 2) // 2) - (row - (column - column % 2) // 2)
+                ring = max(abs(shift), abs(dr), abs(shift + dr))
+                if ring <= rings:
+                    yield i, place, side, r, c, ring
+                    place += 1
+
+
+def count_ebops(x_bits, kernel_bits, bias_bits, rings, stride, grid, factor):
+    """x_bits: (D, H, W, C). kernel_bits: per sub-kernel (depth, rows, columns, C, filters), or
+    (rings + 1, C, filters) when the ring shares its weights."""
+    shared = not isinstance(kernel_bits, list)
+    frames, height, width, channels = x_bits.shape
+    depth = 1 if shared else kernel_bits[0].shape[0]
+    total, positions = 0.0, 0
+    for d in range(frames - depth + 1):
+        for out_row in range(grid[0]):
+            for out_column in range(grid[1]):
+                positions += 1
+                column = stride * out_column
+                row = int(stride * (out_row + 0.5 * (out_column % 2)) - 0.5 * (column % 2))
+                read = {}
+                for i, place, side, r, c, ring in hexagon(row, column, rings):
+                    if not (0 <= r < height and 0 <= c < width):
+                        continue
+                    if shared:
+                        read.setdefault(ring, []).append(x_bits[d, r, c])
+                        continue
+                    for k in range(depth):
+                        for ch in range(channels):
+                            weight = kernel_bits[i][k, place, side, ch].sum()
+                            total += x_bits[d + k, r, c, ch] * weight
+                for ring, cells in read.items():
+                    for ch in range(channels):
+                        bits = np.array([cell[ch] for cell in cells])
+                        weight = kernel_bits[ring, ch].sum()
+                        total += np.log2(1 + (2.0**bits - 1).sum()) * weight
+                        live = (bits > 0).sum()
+                        if weight > 0 and live:
+                            total += 0.65 * bits.sum() * (1 - 1 / live)
+                total += bias_bits.sum()
+    return total * (min(factor, positions) / positions if factor > 0 else 1)
+
+
+@pytest.mark.parametrize("factor", [-1, 1, 5])
+@pytest.mark.parametrize("share", [False, "ring"])
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("kernel, stride", [(1, 1), (2, 1), (1, 2), (2, 3), ((2, 1), 1)], ids=str)
+def test_ebops_equal_a_count_in_plain_loops(kernel, stride, bias, share, factor):
+    volumetric = isinstance(kernel, tuple)
+    if volumetric and share:
+        pytest.skip("a 3D layer shares its weights per frame: one case less in the loops")
+    rng = np.random.default_rng(5)
+    per_element = dict(trainable=False, homogeneous_axis=())
+    shape = (3, 7, 6, 2) if volumetric else (7, 6, 2)
+    layer = (hgly.QConv3d if volumetric else hgly.QConv2d)(
+        3, kernel_size=kernel, strides=stride, share_neighbors=share, use_bias=bias,
+        parallelization_factor=factor,
+        kq_conf=QuantizerConfig("kbi", "weight", k0=1, b0=6, i0=1, **per_element),
+        bq_conf=QuantizerConfig("kbi", "weight", k0=1, b0=5, i0=1, **per_element) if bias else None,
+        iq_conf=QuantizerConfig(
+            "kif", "datalane", k0=1, i0=1, f0=3, overflow_mode="SAT", trainable=False,
+            homogeneous_axis=(0,),
+        ),
+    )  # fmt: skip
+    x = np.zeros((1, *shape), "float32")
+    out = layer(x).shape
+    x_bits = random_bits(layer._iq, (1, *shape), rng)[0]
+    kernel_bits = [
+        random_bits(quantizer, source.shape, rng)
+        for quantizer, source in zip(layer._kqs, layer._kernel_sources())
+    ]
+    bias_bits = random_bits(layer._bq, (3,), rng) if bias else np.zeros(1)
+    if share:
+        kernel_bits = kernel_bits[0].reshape(-1, 2, 3)
+    elif not volumetric:
+        kernel_bits = [k[None] for k in kernel_bits]
+    layer(x, training=True)
+    expected = count_ebops(
+        x_bits.reshape(-1, 7, 6, 2), kernel_bits, bias_bits,
+        kernel[1] if volumetric else kernel, stride, out[-3:-1], factor,
+    )  # fmt: skip
+    assert float(np_(layer.ebops)) == pytest.approx(expected, rel=1e-5, abs=1)
+
+
+def test_the_ebops_of_a_custom_kernel_layer_are_those_of_the_plain_one():
+    kw = dict(kq_conf=fixed(6, 1), bq_conf=fixed(5, 1), iq_conf=act(2, 3))
+    plain = hgly.QConv2d(2, kernel_size=1, **kw)
+    kernels = [np.ones((2, C, 3, 1), "float32"), np.ones((2, C, 2, 2), "float32")]
+    custom = hgly.QConv2d_CustomKernel(kernels, bias=np.ones(2, "float32"), **kw)
+    assert ebops_after_a_call(custom) == ebops_after_a_call(plain) > 0
+
+
+# ---- HGQ2's callbacks, a kernel left in float, freeze ----
+
+
+def mixed_model():
+    """A convolution that counts its EBOPs, one that does not, and a pooling, which never does."""
+    inp = keras.Input((H, W, C))
+    x = hgly.QConv2d(4, kernel_size=1, kq_conf=fixed(6, 1), iq_conf=act(2, 3))(inp)
+    x = hgly.QMaxPool2d(1, iq_conf=act(2, 3))(x)
+    x = hgly.QConv2d(2, 1, kq_conf=fixed(6, 1), iq_conf=act(2, 3), enable_ebops=False)(x)
+    return keras.Model(inp, x)
+
+
+def test_beta_pid_works_on_a_model_with_layers_that_count_nothing():
+    model = mixed_model()
+    model.compile("sgd", "mse")
+    zeros = np.zeros((len(X), H, W, 2), "float32")
+    pid = hgq_sugar.BetaPID(target_ebops=1000, warmup=1, i=0.1)
+    model.fit(X, zeros, epochs=4, verbose=0, callbacks=[hgq_sugar.FreeEBOPs(), pid])
+    counts, silent, pooling = model.layers[1], model.layers[3], model.layers[2]
+    assert float(np_(counts.beta)) > 2e-5  # far above the target: raised from 1e-5
+    assert float(np_(silent.beta)) == 0 == float(np_(pooling.beta))
+    assert int(np_(silent.ebops)) == 0 == int(np_(pooling.ebops))
+
+
+def test_a_kernel_left_in_float_trains_with_its_ebops():
+    layer = hgly.QConv2d(4, kernel_size=1, kq_conf=QuantizerConfig("dummy"), iq_conf=act(2, 3))
+    inp = keras.Input((H, W, C))
+    model = keras.Model(inp, layer(inp))
+    model.compile("sgd", "mse")
+    before = [np.array(w) for w in layer.get_weights()]
+    model.fit(X, np.zeros((len(X), H, W, 4), "float32"), epochs=2, verbose=0)
+    assert any((a != b).any() for a, b in zip(before, layer.get_weights()))
+
+
+@pytest.mark.skipif(
+    keras.backend.backend() == "tensorflow", reason="HGQ2 has no half precision there"
+)
+@pytest.mark.parametrize("dtype", ["mixed_float16", "mixed_bfloat16"])
+def test_freeze_quantizes_the_half_precision_input_that_the_layer_quantized(dtype):
+    # not the global policy: a model saved in half precision and loaded in another process
+    inp = keras.Input((H, W, C))
+    kw = dict(kq_conf=fixed(6, 1), bq_conf=fixed(6, 1), iq_conf=act(2, 5))
+    layer = hgly.QConv2d(4, kernel_size=1, dtype=dtype, **kw)
+    model = keras.Model(inp, layer(inp))
+    # the variables are in float32: they too are rounded to half precision before the quantizer
+    values = np.random.default_rng(2)
+    for variable in [*layer._base_kernels, layer.bias_tensor]:
+        variable.assign(values.uniform(-1, 1, variable.shape).astype("float32"))
+    x = np.random.default_rng(1).uniform(-4, 4, (64, H, W, C)).astype("float32")
+    expected = np_(keras.ops.cast(model(x), "float32"))
+    got = np_(keras.ops.cast(hgly.freeze(model)[0](x), "float32"))
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_a_quantized_layer_inside_a_wrapper_is_refused_by_name():
+    pytest.importorskip("hls4ml")
+    from keras_hexagdly.hls4ml_ext import patch_model_for_hls
+
+    inner = hgly.QConv2d(2, 1, kq_conf=fixed(6, 1), iq_conf=act(2, 3), name="hidden_conv")
+    inp = keras.Input((3, H, W, C))
+    model = keras.Model(inp, keras.layers.TimeDistributed(inner)(inp))
+    with pytest.raises(ValueError, match="hidden_conv"):
+        hgly.freeze(model)
+    with pytest.raises(ValueError, match="hidden_conv"):
+        patch_model_for_hls(model)

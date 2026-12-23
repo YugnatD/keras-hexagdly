@@ -147,7 +147,8 @@ class HexConvLineBuffer(keras.layers.Layer):
         )
 
         if self.share_neighbors:
-            W = keras.ops.take(self.mac_weights, self.ring_idx, axis=0)  # (K, Cin, Cout)
+            # (K, Cin, Cout), and not taken on axis 0: see Conv2d._materialize_kernels
+            W = keras.ops.take(self.mac_weights[None], self.ring_idx, axis=1)[0]
         else:
             W = self.mac_weights  # (K, Cin, Cout)
 

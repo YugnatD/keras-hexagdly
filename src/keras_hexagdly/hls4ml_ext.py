@@ -11,7 +11,9 @@ Usage
     register_hex_gather_layers("Vitis")
     hls_model_input = patch_model_for_hls(trained_model)   # strategy="linebuffer"
 
-    cfg = hls4ml.utils.config_from_keras_model(hls_model_input, granularity="name")
+    cfg = hls4ml.utils.config_from_keras_model(
+        hls_model_input, granularity="name", backend="Vitis"
+    )
     hex_reuse_config(cfg, hls_model_input)      # explicit per-layer ReuseFactor
     check_hls_config(cfg, hls_model_input, io_type="io_stream")
 
@@ -673,7 +675,9 @@ def patch_model_for_hls(model, strategy="linebuffer", allow_unvalidated=False):
         raise TypeError(f"Expected a keras.Model, got {type(model).__name__}.")
 
     unfrozen = [
-        layer.name for layer in _all_layers(model) if getattr(layer, "_hexagdly_qat", False)
+        layer.name  # also inside a wrapper (TimeDistributed...) or a layer made of layers
+        for layer in model._flatten_layers(include_self=False)
+        if getattr(layer, "_hexagdly_qat", False)
     ]
     if unfrozen:
         raise ValueError(
@@ -892,8 +896,8 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
     """Put the ``ap_fixed`` types ``freeze`` computed into an hls4ml config.
 
     ``model`` is the patched model (``patch_model_for_hls(frozen)``), ``config`` what
-    ``hls4ml.utils.config_from_keras_model(model, granularity="name")`` returned and ``types`` the
-    second value of ``freeze(model, activation_quantizers="types")``. For each quantized layer:
+    ``config_from_keras_model(model, granularity="name", backend="Vitis")`` returned and ``types``
+    the second value of ``freeze(model, activation_quantizers="types")``. For each quantized layer:
 
     * ``weight`` / ``bias`` become ``mac_weights`` / ``mac_bias`` of ``<name>_linebuffer``;
     * ``result`` is the precision of the layer output: ``<name>_activation`` when the layer has a
@@ -904,7 +908,9 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
     * ``input`` is the result precision of the layer that feeds it (the input layer, or the previous
       layer when that one has no ``result`` type of its own);
     * ``accum`` becomes the ``AccumPrecision`` of ``<name>_linebuffer`` when ``accumulator`` is
-      ``"exact"`` (the default); ``"default"`` leaves hls4ml's accumulator alone.
+      ``"exact"`` (the default); ``"default"`` leaves hls4ml's accumulator alone. A layer without
+      an ``iq_conf`` has no ``accum``, since its input type is not its own: it gets
+      ``ExactAccumulator``, which starts from the type hls4ml gives its input.
 
     Mutates and returns ``config``. A layer of ``types`` that the model does not have is an error.
     """
@@ -956,6 +962,8 @@ def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fi
             del layer_cfg[conv]["Precision"]
         if accumulator == "exact" and "accum" in entry:
             layer_cfg[conv]["AccumPrecision"] = entry["accum"]
+        elif accumulator == "exact" and "weight" in entry:
+            layer_cfg[conv]["ExactAccumulator"] = True
         if "input" in entry:
             inputs.append((conv, entry["input"]))
 
@@ -1064,10 +1072,13 @@ def _accumulating_results(config, model):
         weight = chosen(layer.name, ir_class, "mac_weights") or default
         bias = chosen(layer.name, ir_class, "mac_bias") or default
         terms = int(layer.neighbor_idx.shape[1]) * int(layer.mac_weights.shape[1])
-        integer = max(weight[0] + source[0] + math.ceil(math.log2(terms)), bias[0])
+        integer = weight[0] + source[0] + math.ceil(math.log2(terms))
+        has_bias = np.any(keras.ops.convert_to_numpy(layer.mac_bias))
+        if has_bias:
+            integer = max(integer, bias[0]) + 1
         exact = option(layer.name, ir_class, "ExactAccumulator")
         if str(exact).strip().lower() in ("true", "1", "yes", "on"):
-            return integer + 1, max(weight[1] + source[1], bias[1])
+            return integer + (not has_bias), max(weight[1] + source[1], bias[1] * has_bias)
         return integer, max(weight[1], source[1])
 
     def native_result(layer, ir_class, source):
@@ -1128,10 +1139,26 @@ def _accumulating_results(config, model):
     return list(adding_up.items())
 
 
+def _native_layers_without_accum(config, model):
+    """hls4ml's own weighted layers whose entry in the config does not mention the accumulator:
+    what ``config_from_keras_model(granularity="name")`` writes when it is not given the backend."""
+    if any(_is_hgq(layer) for layer in _all_layers(model)):
+        return []  # the bit-exact flow computes the types from the quantizers
+    native = (keras.layers.Dense, keras.layers.Conv1D, keras.layers.Conv2D)
+    entries = config.get("LayerName") or {}
+    found = []
+    for layer in model.layers:
+        precision = (entries.get(layer.name) or {}).get("Precision")
+        if isinstance(layer, native) and isinstance(precision, dict) and "accum" not in precision:
+            found.append(layer.name)
+    return found
+
+
 def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False):
     """Check an hls4ml config against what these kernels actually support.
 
-    Warns about settings that synthesise badly, among them result types left to
+    Warns about settings that synthesise badly or give wrong values: accumulators
+    without a type (a config made without its backend), result types left to
     ``auto`` whose widths add up from one layer to the next (models without HGQ2
     quantizers), and grids too large for io_parallel. Returns the list of warning
     strings (also issued via `warnings.warn`), so a caller can assert on it in tests.
@@ -1225,11 +1252,27 @@ def check_hls_config(config, model, io_type="io_stream", allow_unvalidated=False
                 "hardware."
             )
         if mac_block > _MAX_MAC_BLOCK:
+            best = recommended_reuse_factor(layer)
+            advice = (
+                f"Use ReuseFactor>={best}."
+                if shape[1] <= _MAX_MAC_BLOCK
+                else f"No ReuseFactor is enough with {shape[1]} filters, all computed at once "
+                f"({best} gives the fewest multipliers): split the layer."
+            )
             issues.append(
                 f"{layer.name}: ReuseFactor={rf} gives MAC_BLOCK={mac_block} "
                 f"(> {_MAX_MAC_BLOCK}); the weight ROM is likely to be duplicated "
-                f"into BRAM. Use ReuseFactor>={recommended_reuse_factor(layer)}."
+                f"into BRAM. {advice}"
             )
+    unsized = _native_layers_without_accum(config, model)
+    if unsized:
+        issues.append(
+            f"no accumulator type in the config of {', '.join(unsized)}: hls4ml then sums their "
+            "products in the default type of the model, fixed<16,6> unless you set it, where they "
+            "wrap around without a message. Give config_from_keras_model the backend "
+            "(backend='Vitis'), which leaves the accumulators to 'auto', or set "
+            "config['LayerName'][name]['Precision']['accum']."
+        )
     widths = _accumulating_results(config, model)
     if widths:
         issues.append(

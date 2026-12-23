@@ -58,14 +58,16 @@ quantized layer is back to its plain hexagonal layer, with the same outputs (its
 `activation_quantizers="keep"` leaves the activation quantizers in the model as standalone layers, which
 hls4ml's bit-exact flow turns into the types of the export; see the export below, and `"types"` for setting
 them by hand), and, for each quantized layer, the `ap_fixed` types to give hls4ml: `weight`, `bias`, `input`, `result` (for what was quantized) and
-`accum`. `patch_model_for_hls` refuses a model that still has quantized layers.
+`accum`. `patch_model_for_hls` refuses a model that still has quantized layers, and `freeze` one with a
+quantized layer inside a wrapper (`TimeDistributed`...), which it cannot replace.
 
 ## Cost of a model: EBOPs
 
 A convolution with an input quantizer (`iq_conf`) counts its cost in EBOPs (effective bit
-operations: the bits of each weight times the bits of the input it multiplies, as HGQ2 counts bits
-(`i + f`: the sign bit of a signed quantizer is not counted), over the hexagon,
-zero padding of the border excluded, a pruned weight costing nothing) exactly like HGQ2's own layers:
+operations: the bits of each weight times the bits of the input it multiplies, over the hexagon, zero padding of
+the border excluded) exactly like HGQ2's own layers. HGQ2 counts `i + f` bits for a quantizer, plus the sign
+with `overflow_mode="SAT"` (not with `WRAP` nor `SAT_SYM`, the default of the weights, where a pruned weight costs
+nothing);
 during training the loss gets `beta * EBOPs` (`beta0=1e-5` by default, like HGQ2; `enable_ebops=False`
 turns it off, `ebops_factor` scales it), `layer.ebops` holds the last value, and HGQ2's callbacks
 work on a model that mixes these layers with HGQ2's: `FreeEBOPs`, `BetaPID` (aim at a target
@@ -91,7 +93,7 @@ Logic synthesis of eight layers, each on its own (reuse factor 1, 8-bit inputs, 
 | hex, 2 rings, stride 2, 8 -> 16 | 4 118 464 | 114 402 | 79 852 | 0 | 0.70 |
 | the first, `share_neighbors="ring"` | 2 413 061 | 16 757 | 6 871 | 95 | 0.72 |
 | the second, `share_neighbors="ring"` | 977 358 | 27 148 | 10 684 | 183 | 0.76 |
-| `QConv3d`, `(5, 0)`, 1 -> 8, 32 frames | 4 628 736 | 2 296 | 1 732 | 0 | 0.75 |
+| `QConv3d`, `(5, 0)`, stride `(2, 1)`, 1 -> 8, 32 frames | 4 628 736 | 2 296 | 1 732 | 0 | 0.75 |
 | `QConv3d`, `(3, 0)`, 8 -> 8, 14 frames | 18 676 224 | 10 808 | 6 883 | 0 | 0.64 |
 | HGQ2 `QConv2D` 1x1, the first with its frames as channels | 4 628 736 | 32 144 | 17 624 | 0 | 0.55 |
 | HGQ2 `QConv2D` 1x1, the second with its frames as channels | 18 676 224 | 129 696 | 69 980 | 0 | 0.54 |
@@ -119,8 +121,13 @@ layers have none. The two ways to shrink the bit widths,
 ```python
 from hgq.utils.sugar import BetaPID, FreeEBOPs
 
-model.fit(x, y, callbacks=[FreeEBOPs(), BetaPID(target_ebops=20_000, p=1e-5, i=1e-5)])
+pid = BetaPID(target_ebops=20_000, i=0.05, init_beta=1e-7)
+model.fit(x, y, epochs=200, callbacks=[FreeEBOPs(), pid])
 ```
+
+`BetaPID` works on logarithms: after `warmup` epochs (10), `beta` moves by about `i` decades per epoch for each
+decade between the EBOPs and the target. With these gains, a small model of 890,000 EBOPs reached 20,000 after 144
+epochs; with HGQ2's default `i=2e-3` it was still at 148,000 after 200.
 
 ## Export to hls4ml, the types derived by hls4ml
 
@@ -201,7 +208,7 @@ model = keras.Model(inp, hgly.QConv2d(
 frozen, types = hgly.freeze(model, activation_quantizers="types")
 print(types["hex0"])   # weight, bias, input, result, accum
 patched = patch_model_for_hls(frozen)
-config = hls4ml.utils.config_from_keras_model(patched, granularity="name")
+config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Vitis")
 apply_quantized_types(config, patched, types)   # all the types below, in the right places
 ```
 
@@ -219,17 +226,16 @@ With these types the C simulation gives, bit for bit, what the Keras model gives
 (`tests/test_quantized_csim.py`). The one thing that is not a type of your model is the width of the
 accumulator of an exported hex convolution. By default it keeps only the fractional bits of the finer of
 the weights and the input, so with narrow quantized inputs each product loses its low bits and the
-simulation differs from Keras by a few steps. Two settings (both off by default, so existing exports do
-not change) make it exact:
+simulation differs from Keras by a few steps. Two settings, both off by default, make it exact:
 
 * `config["Model"]["ExactAccumulator"] = True`: every accumulator keeps all the fractional bits of the
-  product (`f_weight + f_input`, or those of the bias if finer) and one integer bit for the carry of the
-  bias addition. It can also be set on one layer (`config["LayerName"][name]
-  ["ExactAccumulator"]`), which then wins over the model. The accumulator is wider, so it costs logic:
+  product (`f_weight + f_input`, or those of the bias if finer). It can also be set on one layer
+  (`config["LayerName"][name]["ExactAccumulator"]`), which then wins over the model. The accumulator is wider, so it costs logic:
   see the [measurement](hls4ml.md#accumulator-width).
 * `config["LayerName"][name]["AccumPrecision"] = "ap_fixed<W,I>"`: the type itself. `types[...]
   ["accum"]` (also `layer.accum_type()`) is the exact one for a layer; it needs the type of the input,
   i.e. an `iq_conf`, or the `result` type of the previous layer passed to `accum_type(input_type)`.
+  `apply_quantized_types` sets `ExactAccumulator` on a layer that has no `iq_conf`.
   `AccumPrecision` wins over `ExactAccumulator`. Both are read from the layer's `LayerName` entry, else
   its `LayerType` entry, else `Model`. hls4ml's own key, `config["LayerName"][name]["Precision"]["accum"]`,
   does the same as `AccumPrecision`, which wins if both are set. The typedef hls4ml generates equals

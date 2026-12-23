@@ -411,6 +411,32 @@ def _require_static_spatial(input_shape, dimensions):
 
 
 class HexBase:
+    def _check_bias(self, sub_kernels):
+        """One bias per output channel. Any other length used to broadcast, silently, into a wrong
+        number of channels or into one value for all of them."""
+        channels = sub_kernels[0].shape[0]
+        if self._bias_init is not None and self._bias_init.shape != (channels,):
+            raise ValueError(
+                f"{type(self).__name__}: bias must have one value per output channel, shape "
+                f"({channels},), got shape {self._bias_init.shape}."
+            )
+
+    def _own_weight(self, name, value, dtype, trainable):
+        """A weight that starts from ``value``, for the layers that are given theirs.
+
+        Through ``add_weight`` and not ``keras.Variable``: its path then starts with the name of the
+        layer. Keras' torch backend registers its parameters by path, so of two layers with a
+        ``kernel0`` each it only knew the last one, and ``fit`` never reset the gradients of the
+        other."""
+        value = np.array(value, dtype=dtype)  # a copy: torch may share the memory of an array
+        return self.add_weight(
+            name=name,
+            shape=value.shape,
+            dtype=dtype,
+            trainable=trainable,
+            initializer=lambda shape, dtype=None: keras.ops.convert_to_tensor(value, dtype=dtype),
+        )
+
     def __init__(self):
         self.hexbase_size = None
         self.depth_size = None
@@ -1388,7 +1414,9 @@ class Conv2d(HexBase, keras.layers.Layer):
                 setattr(
                     self,
                     "kernel" + str(i),
-                    keras.ops.take(self.ring_weights, self._ring_idx[i], axis=0),
+                    # Not on axis 0: there the gradient of tf.gather is an IndexedSlices with
+                    # repeated indices, whose pieces Keras squares (Adam) or clips before their sum.
+                    keras.ops.take(self.ring_weights[None], self._ring_idx[i], axis=1)[0],
                 )
         else:
             for i in range(self.hexbase_size + 1):
@@ -1673,19 +1701,15 @@ class Conv2d_CustomKernel(HexBase, keras.layers.Layer):
         # actual weight *values* are restored separately by Keras on load.
         self._sub_kernels_init = [np.asarray(sk, dtype=dtype) for sk in sub_kernels]
         self._bias_init = None if bias is None else np.asarray(bias, dtype=dtype)
+        if not debug:  # the debug kernels replace those given, and the bias with them
+            self._check_bias(sub_kernels)
         for i, sk in enumerate(sub_kernels):
             # (out, in, rows, cols) -> (rows, cols, in, out)
             tf_k = np.transpose(np.asarray(sk, dtype=dtype), (2, 3, 1, 0))
-            setattr(
-                self,
-                "kernel" + str(i),
-                keras.Variable(tf_k, dtype=dtype, trainable=trainable, name=f"kernel{i}"),
-            )
+            setattr(self, f"kernel{i}", self._own_weight(f"kernel{i}", tf_k, dtype, trainable))
 
         if not debug and bias is not None:
-            self.bias_tensor = keras.Variable(
-                np.asarray(bias, dtype=dtype), dtype=dtype, trainable=trainable, name="bias"
-            )
+            self.bias_tensor = self._own_weight("bias", self._bias_init, dtype, trainable)
             self.kwargs = {"bias": self.bias_tensor}
             self.use_bias = True
         else:
@@ -1807,19 +1831,15 @@ class Conv3d_CustomKernel(HexBase, keras.layers.Layer):
         # actual weight *values* are restored separately by Keras on load.
         self._sub_kernels_init = [np.asarray(sk, dtype=dtype) for sk in sub_kernels]
         self._bias_init = None if bias is None else np.asarray(bias, dtype=dtype)
+        if not debug:  # the debug kernels replace those given, and the bias with them
+            self._check_bias(sub_kernels)
         for i, sk in enumerate(sub_kernels):
             # (out, in, depth, rows, cols) -> (depth, rows, cols, in, out)
             tf_k = np.transpose(np.asarray(sk, dtype=dtype), (2, 3, 4, 1, 0))
-            setattr(
-                self,
-                "kernel" + str(i),
-                keras.Variable(tf_k, dtype=dtype, trainable=trainable, name=f"kernel{i}"),
-            )
+            setattr(self, f"kernel{i}", self._own_weight(f"kernel{i}", tf_k, dtype, trainable))
 
         if not debug and bias is not None:
-            self.bias_tensor = keras.Variable(
-                np.asarray(bias, dtype=dtype), dtype=dtype, trainable=trainable, name="bias"
-            )
+            self.bias_tensor = self._own_weight("bias", self._bias_init, dtype, trainable)
             self.kwargs = {"bias": self.bias_tensor}
             self.use_bias = True
         else:
@@ -2036,6 +2056,9 @@ class AvgPool2d(HexBase, keras.layers.Layer):
         return self._count_cache[key]
 
     def call(self, input):
+        # integers: the sum of a window does not fit in the 8 bits of its pixels
+        if not keras.backend.is_float_dtype(keras.backend.standardize_dtype(input.dtype)):
+            input = keras.ops.cast(input, self.compute_dtype)
         # The window centre is always in the grid, so the count is never zero.
         total = self._window_sum(input)
         count = self._window_count(input.shape[1], input.shape[2])
@@ -2081,6 +2104,11 @@ class MaxPool3d(HexBase, keras.layers.Layer):
         kernel_size_unit="rings",
         **kwargs,
     ):
+        if name in ("same", "valid"):  # MaxPool3d(2, 2, "same"), written as for Keras' MaxPooling3D
+            raise ValueError(
+                f"MaxPool3d has no padding argument, and its third positional one is the name: got "
+                f"{name!r}. The hexagonal grid is always padded, the depth never is."
+            )
         kernel_size = _resolve_pool_size(pool_size, kernel_size)
         kernel_size = _plain_ints(kernel_size)
         depth_size, hex_kernel_size = _require_depth_hex_kernel_size("pool_size", kernel_size)

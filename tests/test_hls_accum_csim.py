@@ -108,6 +108,22 @@ def test_bias_wider_than_the_products_does_not_wrap(tmp_path):
     assert np.abs(out - ref).max() < 0.1, accum
 
 
+def test_a_bias_added_to_products_that_fill_the_accumulator_does_not_wrap(tmp_path):
+    """The accumulator had no bit for the carry of the bias: 109.8 + 100 wrapped around at 128."""
+    x = np.full((2, 4, 4, 1), 7.96875, "float32")
+    out, ref, accum = simulate(
+        tmp_path,
+        [np.full(shape, 1.96875, "float32") for shape in (CENTRE_SHAPE, RING_SHAPE)],
+        np.full(2, 100.0, "float32"),
+        x,
+        input_p="ap_ufixed<8,3>",
+        weight_p="ap_ufixed<7,1>",
+        bias_p="ap_ufixed<12,7>",
+    )
+    assert ref.max() > 200
+    np.testing.assert_allclose(out, ref, atol=0.3, err_msg=accum)
+
+
 def exported(tmp_path, activation, configure, name="prj"):
     """A hex convolution exported with every type left to ``auto`` but what ``configure`` sets."""
     register_hex_gather_layers("Vitis")
@@ -205,3 +221,13 @@ def test_accum_precision_wins_over_the_accum_key(tmp_path):
 
     _, hls_model = exported(tmp_path, None, configure)
     assert accum_typedef(hls_model, tmp_path) == "ap_fixed<30,18>"
+
+
+def test_accum_precision_takes_the_spelling_of_hls4ml(tmp_path):
+    """``fixed<60,36>``, what hls4ml writes everywhere, reached the C++ code as it was."""
+
+    def configure(config):
+        config["LayerName"]["c_linebuffer"]["AccumPrecision"] = "fixed<60,36>"
+
+    _, hls_model = exported(tmp_path, None, configure)
+    assert accum_typedef(hls_model, tmp_path).startswith("ap_fixed<60,36")

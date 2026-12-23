@@ -30,7 +30,7 @@ from keras_hexagdly.hls4ml_ext import patch_model_for_hls, hex_reuse_config, che
 register_hex_gather_layers("Vitis")
 hls_ready = patch_model_for_hls(model)                 # strategy="linebuffer"
 
-config = hls4ml.utils.config_from_keras_model(hls_ready, granularity="name")
+config = hls4ml.utils.config_from_keras_model(hls_ready, granularity="name", backend="Vitis")
 hex_reuse_config(config, hls_ready)                    # per-layer ReuseFactor
 check_hls_config(config, hls_ready, io_type="io_stream")
 
@@ -82,9 +82,9 @@ per-layer setting, a single model ends up mixing two different reuse factors.
 
 With `granularity="name"`, every type is left to `auto`, and hls4ml gives each convolution and each
 `Dense` a result as wide as its accumulator. The next layer starts from that width, so the widths add up:
-41, 59, then 91 bits in the float design of the QAT notebook (`ap_fixed<24,12>`), which took 368,000 LUT
-instead of 54,000 with its results at 24 bits. `check_hls_config` warns about it and lists the width
-of each layer. Choose the width yourself, with enough integer bits for the values (they wrap around beyond):
+42, 61, then 93 bits in the float design of the QAT notebook (`ap_fixed<24,12>`). With almost the same widths
+(41, 59 and 91 bits) it took 368,000 LUT, instead of 54,000 with its results at 24 bits. `check_hls_config`
+warns about it and lists the width of each layer. Choose the width yourself, with enough integer bits for the values (they wrap around beyond):
 
 ```python
 for layer in ("conv1_linebuffer", "conv2_linebuffer", "fc1"):
@@ -109,9 +109,9 @@ for layer in ("conv1_linebuffer", "conv2_linebuffer"):
 
 On a 19x14 board grid with two hex layers this took a whole CNN from 6083 to 824
 cycles (x7.4) for about +60 % LUT and +5 % FF (Vitis HLS 2024.2, VC707); it pays
-when latency is the constraint and the LUT are available. The key is read per
-layer (a layer with a `LayerName` entry does not fall back to the `Model`
-section) and ignored with a warning under `io_parallel`, whose kernels are others. It is validated in C
+when latency is the constraint and the LUT are available. The key is read from the
+layer's `LayerName` entry, else its `LayerType` entry, else `Model`, and ignored with a
+warning under `io_parallel`, whose kernels are others. It is validated in C
 simulation, bit for bit against the fused kernel (`tests/test_hls_dataflow_csim.py`), and in
 RTL co-simulation on a small network, with and without `share_neighbors="ring"`, where it matches the
 C result like the fused kernel does (see [Checking the RTL](#checking-the-rtl)). A C simulation
@@ -207,7 +207,8 @@ into the convolution before it.
 ## Accumulator width
 
 The accumulator of an exported hex convolution keeps, by default, the fractional bits of the finer of the
-weights and the input; `config["Model"]["ExactAccumulator"] = True` keeps all the bits of each product
+weights and the input, and has the integer bits of the largest sum, the carry of a non-zero bias included;
+`config["Model"]["ExactAccumulator"] = True` keeps all the fractional bits of each product
 instead (`f_weight + f_input`), so the C simulation of a quantized model equals its Keras model bit for
 bit. It makes the accumulator wider, and that costs logic.
 
@@ -215,7 +216,8 @@ Vitis HLS 2024.2 estimates for one 12x12 convolution, 8 channels to 16, the same
 every run, `io_stream`, `Strategy='Latency'`, reuse factor 1, `xc7vx485tffg1927-2` (XC7VX485T-2FFG1927C),
 5 ns. The square row is hls4ml's own `Conv2D` 3x3 (`padding="same"`, 9 taps instead of the hexagon's 7),
 given the same accumulator type as the hex layer's default one, so that only the geometry and the kernel
-differ:
+differ. These figures were measured before version 0.7.3, which gives the default accumulator one more integer
+bit for the carry of the bias (`<17,12>` instead of `<16,11>` in the first row):
 
 | types (input / weight) | layer | accumulator | LUT | FF | DSP | BRAM_18K | latency (cycles) |
 |---|---|---|---|---|---|---|---|

@@ -221,8 +221,9 @@ class _Quantized:
                 )
         if keras.backend.backend() == "tensorflow" and self.compute_dtype != "float32":
             raise ValueError(
-                "HGQ2 quantizers do not support half precision (mixed_float16 / mixed_bfloat16) "
-                "on the TensorFlow backend: use the torch or JAX backend, or float32."
+                f"HGQ2 quantizers only compute in float32 on the TensorFlow backend, not in "
+                f"{self.compute_dtype}: use the torch or JAX backend for half precision "
+                "(mixed_float16 / mixed_bfloat16), or float32."
             )
         if beta0 is not None and float(beta0) < 0:
             raise ValueError(f"beta0 must be >= 0, got {beta0}.")
@@ -269,7 +270,8 @@ class _Quantized:
                 f"{parallelization_factor!r}."
             )
         self.parallelization_factor = int(parallelization_factor)
-        self._beta = self._ebops = None
+        # _beta and _ebops only exist in a built layer that counts them: HGQ2's BetaPID reads
+        # ``_beta`` of every layer that has the attribute, whatever it holds
         # "bits" / "taps" while the bit widths, not the values, go through the layer
         self._ebops_pass = False
 
@@ -288,7 +290,13 @@ class _Quantized:
         EBOPs pass, the bit widths of the quantizer for that variable."""
         if self._ebops_pass:  # float32: a half precision sum of bits overflows at 65504
             return keras.ops.cast(quantizer.bits_(keras.ops.shape(variable)), "float32")
-        return keras.ops.cast(quantizer(variable), self.compute_dtype)
+        value = keras.ops.cast(quantizer(variable), self.compute_dtype)
+        if keras.backend.backend() == "torch":
+            # A quantizer that changes nothing ("dummy") returns the parameter itself. Torch would
+            # register it under the name of the kernel, then refuse the plain tensors of the EBOPs
+            # pass in its place: a view is not a parameter.
+            value = value.view_as(value)
+        return value
 
     def _materialize_kernels(self):
         """Same as the hexagonal layer's, but the kernels (and the bias) are the quantized ones."""
@@ -424,7 +432,9 @@ class _Quantized:
 
         * one multiplication per filter, by a sum of ``log2(1 + sum(2**b - 1))`` bits: what holds
           the sum of unsigned values of ``b`` bits (``b + log2(n)`` or so for ``n`` equal ones);
-        * the additions of that sum, once for all the filters, at the cost of HGQ2's ``QSum``.
+        * the additions of that sum, once for all the filters, at the cost of HGQ2's ``QSum`` when
+          the inputs have equal bit widths (it takes the narrowest one off the total, this the
+          mean: a little less when they differ).
         """
         ops = keras.ops
         source = self._kernel_sources()[0]
@@ -448,14 +458,14 @@ class _Quantized:
     @property
     def ebops(self):
         """EBOPs of the last training step (0 until one ran), as HGQ2's layers report it."""
-        if self._ebops is None:
+        if getattr(self, "_ebops", None) is None:
             return keras.ops.cast(0, "uint32")
         return keras.ops.cast(self._ebops, self._ebops.dtype)
 
     @property
     def beta(self):
         """The weight of the EBOPs in the loss (set by HGQ2's BetaScheduler / BetaPID)."""
-        if self._beta is None:
+        if getattr(self, "_beta", None) is None:
             return keras.ops.cast(0, "float32")
         return keras.ops.cast(self._beta, self._beta.dtype)
 
@@ -464,11 +474,20 @@ class _Quantized:
         if not self.built:
             raise ValueError(f"{what}() needs a built layer: call it on a tensor first.")
 
+    def _as_in_a_call(self, variable):
+        """What a quantizer reads of a variable during a call, where Keras casts the float32
+        variables of a mixed precision layer to its compute dtype first: the weights are quantized
+        after that rounding, here as well."""
+        return keras.ops.cast(variable, self.compute_dtype)
+
     def quantized_weights(self):
         """The quantized kernel values, as numpy arrays: one per sub-kernel (or the ring
         weights)."""
         self._require_built("quantized_weights")
-        return [_to_numpy(q(w)) for q, w in zip(self._kqs, self._kernel_sources())]
+        return [
+            _to_numpy(quantizer(self._as_in_a_call(source)))
+            for quantizer, source in zip(self._kqs, self._kernel_sources())
+        ]
 
     def quantized_bias(self):
         """The quantized bias as a numpy array (the float bias when ``bq_conf`` is not set)."""
@@ -476,7 +495,7 @@ class _Quantized:
         if not self._has_weights or not self.use_bias:
             return None
         bias = self.bias_tensor
-        return _to_numpy(self._bq(bias) if self._bq is not None else bias)
+        return _to_numpy(self._bq(self._as_in_a_call(bias)) if self._bq is not None else bias)
 
     def weight_type(self):
         """The ``ap_fixed<W,I>`` type that holds every quantized kernel weight exactly (for hls4ml).
@@ -797,7 +816,7 @@ class _FrozenLayer:
         if self.new is not None:
             x = args[0]
             if self.iq is not None:
-                x = self._to_compute_dtype(self.iq(x))
+                x = self._to_compute_dtype(self.iq(self._to_compute_dtype(x)))
             y = self.new(x, *args[1:], **kwargs)
             return self._to_compute_dtype(self.oq(y)) if self.oq is not None else y
         if isinstance(layer, keras.Model):  # a nested model: freeze what it contains
@@ -805,6 +824,18 @@ class _FrozenLayer:
             self.types.update({f"{layer.name}/{name}": entry for name, entry in inner.items()})
             return self.new(*args, **kwargs)
         if not isinstance(layer, _Quantized):
+            inside = [
+                inner.name
+                for inner in layer._flatten_layers(include_self=False)
+                if isinstance(inner, _Quantized)
+            ]
+            if inside:
+                raise ValueError(
+                    f"freeze cannot replace the quantized layers {inside}: they are inside "
+                    f"{type(layer).__name__} {layer.name!r}, which is not a Functional or "
+                    "Sequential model. Use them directly in the model (a TimeDistributed 2D layer "
+                    "is a 3D one with a (1, k) kernel), or freeze what is inside apart."
+                )
             self.new = _copy_layer(layer)
             y = self.new(*args, **kwargs)
             self.new.set_weights(layer.get_weights())
@@ -812,7 +843,8 @@ class _FrozenLayer:
         x = args[0]
         if self.keep and layer._iq is not None:
             self.iq = _frozen_quantizer(layer._iq, f"{layer.name}_iq")
-            x = self._to_compute_dtype(self.iq(x))
+            # the layer casts its input before it quantizes it: rounded twice in half precision
+            x = self._to_compute_dtype(self.iq(self._to_compute_dtype(x)))
             self.iq.set_weights(layer._iq.get_weights())
         config = layer.get_config()
         for name in _QUANTIZER_ARGS + _EBOPS_ARGS:

@@ -145,6 +145,66 @@ def _flatten_permutation(shape):
     return np.moveaxis(torch_index, 0, -1).reshape(-1)
 
 
+# What leaves each value of a (*spatial, C) tensor where it is, and what only moves the values
+_ELEMENTWISE = (
+    "Activation", "ReLU", "LeakyReLU", "PReLU", "ELU", "Softmax", "Identity", "Dropout",
+    "SpatialDropout1D", "SpatialDropout2D", "SpatialDropout3D", "GaussianDropout", "GaussianNoise",
+    "AlphaDropout", "BatchNormalization", "LayerNormalization", "GroupNormalization", "Rescaling",
+)  # fmt: skip
+_MOVING = ("Permute", "Transpose", "Moveaxis", "Swapaxes", "Reshape")
+
+
+def _flat_index(tensor, name):
+    """Where PyTorch, when it flattens the same tensor, puts each value of ``tensor``.
+
+    An array of the shape of ``tensor`` without the batch axis, for a tensor about to be flattened.
+
+    A (*spatial, C) tensor is (C, *spatial) in PyTorch, unless it comes from a ``Dense``: a PyTorch
+    ``Linear`` keeps its features on the last axis too. What moves the values between there and the
+    ``Flatten`` is followed: ``Permute((3, 1, 2))`` gives PyTorch's own order. The PyTorch model is
+    taken to have no such permutation itself.
+    """
+    import warnings
+
+    import keras
+
+    shape = tuple(int(d) for d in tensor.shape[1:])
+    as_they_are = np.arange(int(np.prod(shape))).reshape(shape)
+    channels_last = _flatten_permutation(shape).reshape(shape)
+    try:
+        producer, node_index, _ = tensor._keras_history
+        sources = list(producer._inbound_nodes[node_index].input_tensors)
+    except (AttributeError, IndexError, ValueError, TypeError):
+        return channels_last
+    if len(sources) != 1 or None in tuple(sources[0].shape[1:]):
+        return channels_last
+    kind, source = type(producer).__name__, sources[0]
+    if isinstance(producer, keras.layers.Dense):
+        return as_they_are
+    if isinstance(producer, keras.Model) and len(producer.outputs) == 1:  # what it ends with
+        return _flat_index(producer.outputs[0], name)
+    if kind in _ELEMENTWISE:
+        return _flat_index(source, name)
+    if kind not in _MOVING:
+        # made here: a convolution, a pooling... which Keras can also run on (C, *spatial) tensors
+        channels_first = getattr(producer, "data_format", None) == "channels_first"
+        return as_they_are if channels_first else channels_last
+    if len(source.shape) == 2:  # a vector, reshaped
+        order = _feature_order(source, name)
+        vector = as_they_are.reshape(-1)
+        return (vector if order is None or order is _MODEL_INPUT else order).reshape(shape)
+    index = keras.ops.convert_to_tensor(_flat_index(source, name)[None], dtype="int32")
+    index = np.array(keras.ops.convert_to_numpy(producer.call(index)))[0]
+    if kind != "Reshape" and not np.array_equal(index, as_they_are):
+        warnings.warn(
+            f"{name}: it reads a tensor flattened after {kind} {producer.name!r}, which does not "
+            "put it in PyTorch's (C, H, W) order; its weights are loaded as if the PyTorch model "
+            "had no such permutation. Check with verify_against.",
+            stacklevel=6,
+        )
+    return index
+
+
 def _feature_order(tensor, name):
     """Where each feature of the rank-2 `tensor` sits in the PyTorch model's vector.
 
@@ -155,8 +215,9 @@ def _feature_order(tensor, name):
     Walks back through the layers that keep the features where they are (Dropout, Activation,
     BatchNormalization, a Flatten or Reshape of what is already a vector, a nested model), to a
     Flatten -- or a Reshape to a vector -- of a tensor with a channel axis and at least one other
-    axis. A Concatenate of vectors is followed branch by branch. A layer of another kind that
-    turns such a tensor into a vector gets a warning, since its feature order is unknown.
+    axis, whose own order is in ``_flat_index``. A Concatenate of vectors is followed branch by
+    branch. A layer of another kind that turns such a tensor into a vector gets a warning, since its
+    feature order is unknown.
     """
     import warnings
 
@@ -213,7 +274,10 @@ def _feature_order(tensor, name):
                 continue
             if len(shape) < 3 or any(d is None for d in shape[1:]):
                 return None
-            return _flatten_permutation(tuple(int(d) for d in shape[1:]))
+            index = _flat_index(source, name)
+            if getattr(producer, "data_format", None) == "channels_first":
+                index = np.moveaxis(index, 0, -1)  # what this Flatten does first
+            return index.reshape(-1)
         if len(shape) != 2:
             if out_rank == 2 and "Global" not in type(producer).__name__:
                 warnings.warn(

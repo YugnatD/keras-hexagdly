@@ -7,6 +7,7 @@ The 3D layers are in test_hex_3d_csim.py.
 """
 
 import shutil
+import subprocess
 
 import numpy as np
 import pytest
@@ -135,6 +136,43 @@ def test_the_window_is_for_stride_1_only(tmp_path):
         convert(tmp_path / str(strides), keras.Model(inputs, x)).write()
         parameters = (tmp_path / str(strides) / "prj" / "firmware" / "parameters.h").read_text()
         assert ("shift_window  = true;" in parameters) is expected
+
+
+@needs_gxx
+@pytest.mark.parametrize("strides, reuse, pixels", [(2, 1, 1), (2, 3, 2), (1, 1, 4)])
+def test_the_kernel_reads_inside_its_tables(tmp_path, strides, reuse, pixels):
+    """The strided kernel read one row past its table in the iterations that only flush the
+    pipeline: the value was not used, but the address does not exist."""
+    inputs = keras.Input((6, 7, 2))
+    model = keras.Model(inputs, hgly.Conv2d(3, 1, strides=strides, name="conv")(inputs))
+    convert(tmp_path, on_a_grid(model), reuse, pixels).write()
+    built = subprocess.run(
+        ["g++", "-std=c++0x", "-w", "-fsanitize=address,bounds", "-fno-sanitize-recover=all",
+         '-DWEIGHTS_DIR="firmware/weights"', "-I.", "-Ifirmware/ap_types", "firmware/m.cpp",
+         "m_test.cpp", "-o", "bench"],
+        cwd=tmp_path / "prj", capture_output=True, text=True,
+    )  # fmt: skip
+    if built.returncode and "sanitize" in built.stderr + built.stdout:
+        pytest.skip("g++ has no address sanitizer here")
+    assert built.returncode == 0, built.stderr[-2000:]
+    run = subprocess.run(["./bench"], cwd=tmp_path / "prj", capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-3000:]
+
+
+def test_the_parallelization_factor_of_the_model_section_is_read(tmp_path):
+    """A ``LayerName`` entry without the key hid the one of ``Model``: one pixel at a time."""
+    register_hex_gather_layers("Vitis")
+    inputs = keras.Input((6, 7, 2))
+    patched = patch_model_for_hls(keras.Model(inputs, hgly.Conv2d(3, 1, name="conv")(inputs)))
+    config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Vitis")
+    config["Model"]["ParallelizationFactor"] = 7
+    hls_model = hls4ml.converters.convert_from_keras_model(
+        patched, hls_config=config, io_type="io_parallel", backend="Vitis",
+        output_dir=str(tmp_path / "prj"),
+    )  # fmt: skip
+    hls_model.write()
+    parameters = (tmp_path / "prj" / "firmware" / "parameters.h").read_text()
+    assert "n_partitions = 6;" in parameters and "n_pixels     = 7;" in parameters
 
 
 def test_every_pixel_at_once_keeps_the_pipeline_style(tmp_path):

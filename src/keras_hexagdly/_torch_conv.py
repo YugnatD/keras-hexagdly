@@ -10,7 +10,8 @@ Seen from an output column of a given parity, the cells of the kernel are at fix
 convolution is therefore two ordinary ones (even output columns, odd output columns), whose kernels
 are the cells laid out in a dense rectangle with zeros where the hexagon has none, at a stride of
 two columns; their outputs are interleaved. Same values up to the rounding of the sums, which are
-not done in the same order.
+not done in the same order, as long as the input is finite: a NaN or an infinity also reaches the
+outputs that read it through one of these zeros (0 * NaN is NaN), 9 instead of 7 for one ring.
 
 The decomposition in ``HexBase`` stays the reference: the offsets are computed from its own padding
 and slicing arithmetic, and the tests compare the two.
@@ -134,13 +135,11 @@ def dense_hex_conv(layer, input):
             y = F.conv2d(F.pad(x, pads), kernel, bias, stride=(stride, 2 * stride))
         outputs.append(y)
 
-    if len(outputs) == 2:
-        even, odd = outputs
-        if odd.shape[-1] < even.shape[-1]:
-            odd = F.pad(odd, (0, 1))
-        y = torch.stack((even, odd), dim=-1).flatten(-2)
-        if y.shape[-1] != out_cols:
-            y = y[..., :out_cols]
-    else:
-        y = outputs[0]
-    return y.permute(0, 2, 3, 4, 1) if volumetric else y.permute(0, 2, 3, 1)
+    # channels-last, and contiguous like the output of any Keras layer: ``y.view(...)`` works
+    if len(outputs) == 2 and outputs[1].shape[-1] < outputs[0].shape[-1]:
+        outputs[1] = F.pad(outputs[1], (0, 1))
+    outputs = [y.movedim(1, -1) for y in outputs]
+    if len(outputs) == 1:
+        return outputs[0].contiguous()
+    y = torch.stack(outputs, dim=-2).flatten(-3, -2)
+    return y if y.shape[-2] == out_cols else y[..., :out_cols, :].contiguous()
