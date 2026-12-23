@@ -18,6 +18,8 @@ What it adds to HexagDLy:
 - **`depth_padding="same"`** on `Conv3d`: the depth (time) axis keeps its length.
 - **[Continual mode](#reading-a-stream-frame-by-frame)** (`to_continual`): a 3D model trained on clips reads a stream
   frame by frame, without computing the older frames again, in Keras and on the FPGA.
+- **[Weights that change while the circuit runs](https://github.com/YugnatD/keras-hexagdly/blob/main/guides/hls4ml.md#weights-that-change-while-the-circuit-runs)**
+  (`loadable_weights`): several sets of weights in one FPGA design, or new ones loaded into it.
 - **[Kernel sizes as square widths](#kernel-size-in-rings-or-in-pixels)** (`kernel_size_unit="pixels"`), and a true 1x1.
 - **Keras arguments**: the layers take the keyword arguments of `Conv2D`, `MaxPool2D` and `AveragePooling2D`.
 
@@ -26,7 +28,7 @@ What it adds to HexagDLy:
 ```
 pip install keras-hexagdly          # the layers
 pip install keras-hexagdly[qat]     # + quantization-aware training (HGQ2, Python >= 3.10)
-pip install keras-hexagdly[hls]     # + FPGA export (hls4ml >= 1.3.0, Python >= 3.10)
+pip install keras-hexagdly[hls]     # + FPGA export (hls4ml 1.3 or 1.4, Python >= 3.10)
 ```
 
 Install the Keras backend of your choice yourself (`tensorflow`, `jax` or `torch`). With JAX 0.12, add `scipy`: Keras

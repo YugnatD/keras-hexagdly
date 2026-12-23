@@ -25,16 +25,15 @@ def node(
     variable = SimpleNamespace(type=SimpleNamespace(precision=input_precision))
     config = None
     if model is not None or layer is not None:
+        sections = {"HLSConfig": {"Model": model or {}, "LayerName": {"hex": layer or {}}}}
         config = SimpleNamespace(
-            get_layer_config_value=lambda _node, key, default=None: (layer or {}).get(key, default),
-            get_config_value=lambda key, default=None: {"HLSConfig": {"Model": model or {}}}.get(
-                key, default
-            ),
+            get_config_value=lambda key, default=None: sections.get(key, default)
         )
     return SimpleNamespace(
         get_weights=lambda name: bias if name == "mac_bias" else weights,
         get_input_variable=(lambda: variable) if input_precision is not None else (lambda: 1 / 0),
         model=None if config is None else SimpleNamespace(config=config),
+        name="hex",
     )
 
 
@@ -190,10 +189,13 @@ def test_an_old_hls4ml_is_refused_with_a_message(monkeypatch):
     monkeypatch.setattr(hls4ml, "__version__", "1.2.0")
     with pytest.raises(ImportError, match=r"needs hls4ml >= 1\.3\.0 \(found 1\.2\.0\)"):
         hls4ml_handler._require_hls4ml_version()
-    monkeypatch.setattr(hls4ml, "__version__", "1.3.0")
-    hls4ml_handler._require_hls4ml_version()
-    monkeypatch.setattr(hls4ml, "__version__", "2.0.1.dev3")
-    hls4ml_handler._require_hls4ml_version()
+    for supported in ("1.3.0", "1.3.2.dev3", "1.4.0", "1.4.1"):
+        monkeypatch.setattr(hls4ml, "__version__", supported)
+        hls4ml_handler._require_hls4ml_version()
+    for later in ("1.5.0", "2.0.1.dev3"):
+        monkeypatch.setattr(hls4ml, "__version__", later)
+        with pytest.raises(ImportError, match=r"does not support hls4ml 1\.5 and later"):
+            hls4ml_handler._require_hls4ml_version()
 
 
 def test_an_unsigned_bias_gets_a_sign_bit_in_a_signed_accumulator():
@@ -210,13 +212,15 @@ def test_the_hex_options_fall_back_from_the_layer_to_the_model_section():
     from keras_hexagdly.hls4ml_handler import _layer_option
 
     def configured(layer, model, layer_type=None):
-        sections = {"HLSConfig": {"Model": model, "LayerType": {"HHexConvLineBuffer": layer_type}}}
+        by_type = {"HHexConvLineBuffer": layer_type}
+        sections = {
+            "HLSConfig": {"Model": model, "LayerType": by_type, "LayerName": {"hex": layer}}
+        }
         config = SimpleNamespace(
-            get_layer_config_value=lambda _node, key, default=None: layer.get(key, default),
-            get_config_value=lambda key, default=None: sections.get(key, default),
+            get_config_value=lambda key, default=None: sections.get(key, default)
         )
         return SimpleNamespace(
-            model=SimpleNamespace(config=config), class_name="HHexConvLineBuffer"
+            model=SimpleNamespace(config=config), name="hex", class_name="HHexConvLineBuffer"
         )
 
     assert (

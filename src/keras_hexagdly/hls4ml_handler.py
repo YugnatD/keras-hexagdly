@@ -257,22 +257,23 @@ def _layer_option(node, key, default=None):
     ``ParallelizationFactor``, read from the layer's ``LayerName`` entry, else its ``LayerType``
     entry, else ``Model``.
 
-    hls4ml's ``get_layer_config_value`` stops at the first section that has an entry for the
-    layer, and ``config_from_keras_model(granularity="name")`` gives every layer a ``LayerName``
-    entry: a key set at the ``LayerType`` or ``Model`` level was then ignored without a word.
+    Read from the configuration itself: hls4ml 1.3 has a function that stops at the first section
+    with an entry for the layer, so that a key of ``LayerType`` or ``Model`` was ignored without a
+    word (``config_from_keras_model(granularity="name")`` gives every layer a ``LayerName`` entry),
+    and hls4ml 1.4 has none.
     """
     model = getattr(node, "model", None)
     if model is None:
         return default
-    value = model.config.get_layer_config_value(node, key, None)
-    if value is None:
-        hls_config = model.config.get_config_value("HLSConfig", None) or {}
-        class_name = getattr(node, "class_name", None)
-        for section in (hls_config.get("LayerType", {}).get(class_name), hls_config.get("Model")):
-            if section and section.get(key) is not None:
-                value = section[key]
-                break
-    return default if value is None else value
+    hls_config = model.config.get_config_value("HLSConfig", None) or {}
+    for section in (
+        hls_config.get("LayerName", {}).get(getattr(node, "name", None)),
+        hls_config.get("LayerType", {}).get(getattr(node, "class_name", None)),
+        hls_config.get("Model"),
+    ):
+        if section and section.get(key) is not None:
+            return section[key]
+    return default
 
 
 def _accum_override(node):
@@ -611,6 +612,105 @@ def _window_params(node, params):
 # ---------------------------------------------------------------------------
 
 
+def _loadable(node, name):
+    """What ``loadable_weights`` declared for a weight variable that is a port, else None."""
+    if name not in (node.attributes.get("external_parameters") or ()):
+        return None
+    return (_layer_option(node, "LoadableWeights") or {}).get(name)
+
+
+def _loadable_type(node, name):
+    """The type of a weight variable that is a port, whatever its values are now, or None."""
+    declared = _loadable(node, name)
+    if declared is None:
+        return None
+    return node.model.config.backend.convert_precision_string(declared["precision"])
+
+
+def _loadable_range(node, name):
+    """The smallest value, the largest one and the step of a weight variable that is a port."""
+    declared, precision = _loadable(node, name), _loadable_type(node, name)
+    if declared.get("power_of_two"):
+        largest, smallest = declared["power_of_two"]
+        return -(2.0**largest), 2.0**largest, 2.0**smallest
+    step = 2.0 ** (precision.integer - precision.width)
+    signed = bool(precision.signed)
+    top = 2.0 ** (precision.integer - signed)
+    return -top if signed else 0.0, top - step, step
+
+
+def _init_loadable(node):
+    """Read what ``loadable_weights`` wrote in the config, and refuse what the kernels cannot do."""
+    declared = _layer_option(node, "LoadableWeights")
+    if not declared:
+        return
+    get = node.model.config.get_config_value
+    if (_hls4ml_version() or _MIN_HLS4ML) < (1, 4):
+        raise NotImplementedError(
+            f"{node.name}: weights that can be loaded need hls4ml 1.4 (found {hls4ml.__version__})."
+        )
+    if get("IOType") != "io_parallel" or get("Backend") != "Vitis":
+        raise NotImplementedError(
+            f"{node.name}: weights that can be loaded need io_type='io_parallel' and "
+            f"backend='Vitis', got {get('IOType')!r} and {get('Backend')!r}."
+        )
+    if node.model.config.get_reuse_factor(node) != 1:
+        raise NotImplementedError(
+            f"{node.name}: weights that can be loaded need ReuseFactor=1, every product at once."
+        )
+    node.set_attr("external_parameters", tuple(declared))
+    for name in declared:
+        low, high, step = _loadable_range(node, name)
+        values = np.asarray(node.get_weights(name).data, dtype=np.float64)
+        fits = (values >= low) & (values <= high) & (values / step == np.round(values / step))
+        if declared[name].get("power_of_two"):
+            exponents = np.log2(np.abs(np.where(values == 0, 1, values)))
+            fits &= exponents == np.round(exponents)
+        if not fits.all():
+            raise ValueError(
+                f"{node.name}: {name} has values that its declared type cannot hold, "
+                f"{values[~fits][:4].tolist()}: they would change without a word. Declare a wider "
+                "type in loadable_weights, or round the weights of the model first."
+            )
+        precision = _loadable_type(node, name)
+        node.get_weights(name).type.precision = precision
+        node.get_weights(name).update_precision(precision)
+
+
+def _describe_loadable(node, role, var):
+    """The ports of a weight variable for ``hls4ml.contrib.parameter_banks``: one for each value."""
+    from hls4ml.model.external_parameters import CompleteLayout, ExternalParameter, FlatOrder
+
+    return ExternalParameter(
+        name=var.name,
+        layer=node.name,
+        layer_class=node.class_name,
+        role=role,
+        tensor_shape=[var.data_length],
+        n_scalars=var.data_length,
+        precision=var.type.precision,
+        reuse_factor=node.get_attr("reuse_factor"),
+        strategy=str(node.get_attr("strategy")),
+        interface_kind="scalar_bundle",
+        data_width=var.type.precision.width,
+        flat_order=FlatOrder(["value"], ["value"], [var.data_length]),
+        layout=CompleteLayout(),
+    )
+
+
+def _register_loadable():
+    """Tell hls4ml 1.4 how the kernels read weights that are ports, for its parameter banks."""
+    try:
+        from hls4ml.backends.vitis.passes import external_parameters
+
+        layouts = external_parameters._LAYOUTS
+    except (ImportError, AttributeError):  # hls4ml 1.3
+        return
+    for strategy in ("latency", "resource"):
+        for role in ("mac_weights", "mac_bias"):
+            layouts["io_parallel", strategy, "HHexConvLineBuffer", role] = _describe_loadable
+
+
 class HHexConvLineBuffer(Layer):
     """hls4ml IR node for HexConvLineBuffer (fused hex conv, stride 1)."""
 
@@ -633,6 +733,7 @@ class HHexConvLineBuffer(Layer):
         WeightAttribute("mac_bias"),
         TypeAttribute("mac_bias"),
         TypeAttribute("accum"),  # filled in by hls4ml's bit-exact flow (see _bit_exact_accum)
+        Attribute("external_parameters", value_type=tuple, default=()),  # see _loadable
     ]
 
     def initialize(self):
@@ -645,6 +746,7 @@ class HHexConvLineBuffer(Layer):
         )
         self.add_weights_variable(name="mac_weights", var_name="w{index}")
         self.add_weights_variable(name="mac_bias", var_name="b{index}")
+        _init_loadable(self)
 
 
 class HexConvLineBufferHandler(KerasV3LayerHandler):
@@ -741,7 +843,7 @@ struct config{index} : nnet::hex_conv_linebuffer_config {{
     // Product kernel chosen from the data/weight precisions, exactly as
     // hls4ml does for its own layers (see _product_type).
     template<class x_T, class y_T> using product = nnet::product::{product_type}<x_T, y_T>;
-}};
+{shift_member}}};
 const unsigned config{index}::row_map[] = {{{row_map_vals}}};
 const int config{index}::indices[] = {{{indices_vals}}};
 const int config{index}::off_even[][2] = {{{off_even_vals}}};
@@ -816,6 +918,10 @@ class HexConvLineBufferConfigTemplate(LayerConfigTemplate):
         params["accum_t_str"] = _accum_type_str(node, n_terms)
         params["ringsum_t_str"] = _ringsum_type_str(node, params["accum_t_str"])
         params["product_type"] = _product_type(node)
+        shifts = (_loadable(node, "mac_weights") or {}).get("power_of_two")
+        params["shift_member"] = (
+            "    static const bool     shift_weights = true;\n" if shifts else ""
+        )
         return self.template.format(**params)
 
 
@@ -1603,20 +1709,41 @@ def _register_bit_exact_kif():
         k_in, i_in, f_in = (np.asarray(x) for x in bit_exact.get_input_kifs(layer)[0])
         kg, ig, fg = gathered(layer, (k_in, i_in, f_in))
         n_out = kg.shape[0]
+
+        def values_or_range(name, shape):  # the values, or all those a port can be given
+            if _loadable(layer, name) is None:
+                return None
+            return QIntervalArray(*(np.full(shape, x) for x in _loadable_range(layer, name)))
+
         weights = np.asarray(a["mac_weights"].data, dtype=np.float64)
         weights = weights.reshape(a["num_weight_rows"], n_chan, n_filt)
         if a["share_neighbors"]:
             weights = weights[np.asarray(layer.get_attr("row_map_data"))]  # slot -> its ring
-        kernel = weights.reshape(k * n_chan, n_filt)
+        kernel = values_or_range("mac_weights", (k * n_chan, n_filt))
+        if kernel is None:
+            kernel = weights.reshape(k * n_chan, n_filt)
         qin = QIntervalArray.from_kif(
             kg.reshape(n_out, -1), ig.reshape(n_out, -1), fg.reshape(n_out, -1)
         )
         qout = qin @ kernel
         bias = a["mac_bias"]
         if bias is not None:
-            qout = qout + np.asarray(bias.data, dtype=np.float64)
+            any_bias = values_or_range("mac_bias", (n_filt,))
+            qout = qout + (
+                np.asarray(bias.data, dtype=np.float64) if any_bias is None else any_bias
+            )
         shape = _grid_shape(a.get("n_frames", 1), a["out_height"], a["out_width"], n_filt)
         return tuple(x.astype(np.int16).reshape(shape) for x in qout.to_kif())
+
+    @bit_exact.register_precision.register(HHexConvLineBuffer)
+    def _(layer):
+        bit_exact.default_register_precision(layer)  # types that hold the values of the weights...
+        for name in ("mac_weights", "mac_bias"):
+            precision = _loadable_type(layer, name)
+            if precision is not None:  # ... and, for a port, all those it can be given
+                layer.attributes[f"{name}_t"].precision = precision
+                layer.get_weights(name).update_precision(precision)
+                layer.model.config.layer_name_precision[f"{layer.name}_{name}"] = str(precision)
 
     # hls4ml 1.3.0 returns a (1, C) array for the output of a global 2D pooling, one rank too many
     # for the layers after it (an HGQ2 quantizer asserts equal ranks); it is a (C,) vector.
@@ -1676,24 +1803,41 @@ def _register_bit_exact_kif():
 
 
 _MIN_HLS4ML = (1, 3, 0)
+_UNSUPPORTED_HLS4ML = (1, 5)  # the first version the export was not adapted to
 
 
-def _require_hls4ml_version():
-    """The export needs hls4ml >= 1.3.0.
-
-    Earlier versions do not register the Keras handlers of the hex layers by themselves (1.2: no
-    metaclass), and the C simulations they give for these kernels were found to be all zeros.
-    """
+def _hls4ml_version():
+    """The version of hls4ml as numbers, ``(1, 4, 0)``, or None when it cannot be read."""
     parts = []
     for piece in str(getattr(hls4ml, "__version__", "")).split(".")[:3]:
         digits = "".join(ch for ch in piece if ch.isdigit())
         if not digits:
-            return  # a version string we cannot read: do not get in the way
+            return None
         parts.append(int(digits))
-    if tuple(parts) < _MIN_HLS4ML:
+    return tuple(parts)
+
+
+def _require_hls4ml_version():
+    """The export needs hls4ml 1.3 or 1.4.
+
+    Earlier versions do not register the Keras handlers of the hex layers by themselves (1.2: no
+    metaclass), and the C simulations they give for these kernels were found to be all zeros. A
+    later one can remove what the export goes through, as 1.4.0 did: each is to be validated first.
+    """
+    parts = _hls4ml_version()
+    if parts is None:
+        return  # a version string we cannot read: do not get in the way
+    if parts < _MIN_HLS4ML:
         raise ImportError(
             "The hls4ml export of keras-hexagdly needs hls4ml >= "
-            f"{'.'.join(map(str, _MIN_HLS4ML))} (found {hls4ml.__version__}): pip install -U hls4ml"
+            f"{'.'.join(map(str, _MIN_HLS4ML))} (found {hls4ml.__version__}): "
+            "pip install -U 'hls4ml<1.5'"
+        )
+    if parts >= _UNSUPPORTED_HLS4ML:
+        raise ImportError(
+            "The hls4ml export of keras-hexagdly does not support hls4ml "
+            f"{'.'.join(map(str, _UNSUPPORTED_HLS4ML))} and later yet "
+            f"(found {hls4ml.__version__}): pip install 'hls4ml<1.5'"
         )
 
 
@@ -1830,20 +1974,21 @@ def _register_result_precision():
     opt._hex_result_patched = True
 
 
-_KNOWN_BACKENDS = ("Vivado", "Vitis", "VivadoAccelerator")
+_KNOWN_BACKENDS = ("Vivado", "Vitis", "VivadoAccelerator", "VitisUnified")  # the last: hls4ml 1.4
 
 
 def _register_quantizer_merge():
     """Merge the equal activation quantizers that read one tensor, before the bit-exact flow.
 
-    In ``io_stream``, hls4ml 1.3.0 has no kernel for a quantizer: it must melt into the type of the
+    In ``io_stream``, hls4ml 1.3 has no kernel for a quantizer: it must melt into the type of the
     layer before it, which hls4ml only does when that layer feeds nothing else. Two branches that
     each quantize their input (what the EBOPs need) therefore stop the conversion, with a message
     about heterogeneous quantization, even when the two quantizers are the same. Here the branches
     then read a single one, which melts as usual: same values, and the types hls4ml would give a
     model written with one shared quantizer. This holds for the quantizers of HGQ2's own layers as
     well as for those that ``freeze`` leaves in the model. Quantizers that differ are left alone,
-    with a warning that says what stops the conversion.
+    with a warning that says what stops the conversion. hls4ml 1.4 writes them as a copy of the
+    tensor in another type: nothing to warn about, and equal ones still take one copy, not two.
     """
     try:
         from hls4ml.model.flow.flow import get_flow
@@ -1856,6 +2001,7 @@ def _register_quantizer_merge():
         return
     if "hex_merge_equal_quantizers" in flow:
         return
+    needs_one_reader = (_hls4ml_version() or _MIN_HLS4ML) < (1, 4)
 
     def same(a, b):
         return (
@@ -1883,13 +2029,15 @@ def _register_quantizer_merge():
                     reader.inputs = [twin.outputs[0] if t == output else t for t in reader.inputs]
                 model.remove_node(node)
             readers = readers_of(model, tensor)
-            if kept and len(readers) > 1 and model.config.get_config_value("IOType") == "io_stream":
+            stops = needs_one_reader and model.config.get_config_value("IOType") == "io_stream"
+            if kept and len(readers) > 1 and stops:
                 warnings.warn(
                     f"{len(readers)} layers read the tensor {tensor!r}, and the quantizers among "
                     f"them ({', '.join(node.name for node in kept)}) cannot be merged into one. "
-                    "hls4ml has no io_stream kernel for them: expect it to stop with 'Heterogenous "
-                    "quantization for activations...'. Give every branch the same input quantizer, "
-                    "with bit widths that are not trained apart (trainable=False).",
+                    "hls4ml 1.3 has no io_stream kernel for them: expect it to stop with "
+                    "'Heterogenous quantization for activations...'. Use hls4ml 1.4, or give every "
+                    "branch the same input quantizer, with bit widths that are not trained apart "
+                    "(trainable=False).",
                     stacklevel=2,
                 )
         return True  # done: hls4ml does not run it again on this model
@@ -1992,19 +2140,15 @@ def register_hex_gather_layers(backend_name=None):
         _require_hls4ml_version()
 
         # Register hls4ml IR layer types
-        hls4ml.model.layers.register_layer("HHexConvLineBuffer", HHexConvLineBuffer)
-        hls4ml.model.layers.register_layer("HHexConvLineBuffer3D", HHexConvLineBuffer3D)
-        hls4ml.model.layers.register_layer("HHexPoolLineBuffer", HHexPoolLineBuffer)
-        hls4ml.model.layers.register_layer("HHexPoolLineBuffer3D", HHexPoolLineBuffer3D)
-        hls4ml.model.layers.register_layer("HHexDepthStack", HHexDepthStack)
-        hls4ml.model.layers.register_layer("HHexDepthPool", HHexDepthPool)
-        hls4ml.model.layers.register_layer("HHexFrameHistory", HHexFrameHistory)
+        for layer_class in _LAYER_CLASSES:
+            hls4ml.model.layers.register_layer(layer_class.__name__, layer_class)
 
         _register_bit_exact_kif()
         _register_result_precision()
         _register_pipeline_style()
         _register_quantizer_merge()
         _register_history_fusion()
+        _register_loadable()
         _registered = True
 
     known = {name.lower(): name for name in _KNOWN_BACKENDS}
@@ -2025,10 +2169,11 @@ def register_hex_gather_layers(backend_name=None):
         if not isinstance(backend, hls4ml.backends.VivadoBackend):
             raise ValueError(
                 f"The hexagonal layers cannot be exported with the hls4ml backend {name!r}: their "
-                "kernels are written for Vivado HLS and Vitis HLS. Use backend='Vitis', 'Vivado' "
-                "or 'VivadoAccelerator'."
+                "kernels are written for Vivado HLS and Vitis HLS. Use backend='Vitis', "
+                "'VitisUnified', 'Vivado' or 'VivadoAccelerator'."
             )
         _register_sources(backend)
+        _declare_layers(backend)
         if name == template_name:
             _register_templates(backend, _CONFIG_TEMPLATES + _FUNCTION_TEMPLATES)
         elif name == "Vitis":
@@ -2036,6 +2181,15 @@ def register_hex_gather_layers(backend_name=None):
         _registered_backends.add(backend.name)
 
 
+_LAYER_CLASSES = (
+    HHexConvLineBuffer,
+    HHexConvLineBuffer3D,
+    HHexPoolLineBuffer,
+    HHexPoolLineBuffer3D,
+    HHexDepthStack,
+    HHexDepthPool,
+    HHexFrameHistory,
+)
 _CONFIG_TEMPLATES = (
     HexConvLineBufferConfigTemplate,
     HexConvLineBuffer3DConfigTemplate,
@@ -2056,7 +2210,18 @@ _FUNCTION_TEMPLATES = (
 )
 
 
+def _declare_layers(backend):
+    """hls4ml 1.4 stops at a layer that is not in the list of what the backend supports."""
+    if hasattr(backend, "register_feature"):
+        for layer_class in _LAYER_CLASSES:
+            backend.register_feature(layer_class)
+
+
 def _register_templates(backend, templates):
+    if hasattr(backend, "register_feature"):  # hls4ml 1.4, where register_template is deprecated
+        for template in templates:
+            backend.register_feature(template().layer_class[0], templates=[template])
+        return
     for template in templates:
         backend.register_template(template)
 

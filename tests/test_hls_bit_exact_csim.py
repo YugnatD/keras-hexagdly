@@ -7,6 +7,7 @@ compile the C simulation and require it to equal the Keras model exactly, with n
 """
 
 import shutil
+import warnings
 
 import numpy as np
 import pytest
@@ -375,13 +376,13 @@ def hgq_conv(filters, name, iq):
     )
 
 
-def convert_two_branches(tmp_path, model):
+def convert_two_branches(tmp_path, model, io_type="io_stream"):
     frozen, _ = hgly.freeze(model)
     register_hex_gather_layers("Vitis")
     patched = patch_model_for_hls(frozen)
     config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Vitis")
     return hls4ml.converters.convert_from_keras_model(
-        patched, hls_config=config, io_type="io_stream", backend="Vitis",
+        patched, hls_config=config, io_type=io_type, backend="Vitis",
         output_dir=str(tmp_path / "prj"), part="xc7vx485tffg1927-2", clock_period=5,
     )  # fmt: skip
 
@@ -399,6 +400,26 @@ def test_two_branches_with_the_same_input_quantizer_export_exactly(tmp_path, con
         np.testing.assert_array_equal(simulated.reshape(expected.shape), expected)
 
 
+HLS4ML_1_3 = hls4ml.__version__.startswith("1.3.")
+
+
+@pytest.mark.skipif(HLS4ML_1_3, reason="hls4ml 1.3 stops on it")
+@pytest.mark.parametrize("io_type", ["io_stream", "io_parallel"])
+@pytest.mark.parametrize("conv", [hex_conv, hgq_conv])
+def test_two_branches_with_different_input_quantizers_export_exactly(tmp_path, conv, io_type):
+    model = two_branches(conv, same=False)
+    x = np.random.default_rng(0).uniform(-1, 1, (32, H, W, 2)).astype("float32")
+    reference = [keras.ops.convert_to_numpy(y) for y in model(x)]
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot be merged")
+        hls_model = convert_two_branches(tmp_path, model, io_type)
+    hls_model.compile()
+    for simulated, expected in zip(hls_model.predict(x), reference):
+        assert np.abs(expected).max() > 0
+        np.testing.assert_array_equal(simulated.reshape(expected.shape), expected)
+
+
+@pytest.mark.skipif(not HLS4ML_1_3, reason="hls4ml 1.4 converts it")
 def test_two_branches_with_different_input_quantizers_are_explained(tmp_path):
     with pytest.warns(UserWarning, match="left_iq, right_iq.* cannot be merged"):
         with pytest.raises(NotImplementedError, match="Heterogenous"):

@@ -162,6 +162,85 @@ struct hex_conv_linebuffer_config {
     // Ring sharing stays valid for all of them: every supported product is
     // distributive, so w*(x_a + x_b) == w*x_a + w*x_b still holds.
     template <class x_T, class y_T> using product = nnet::product::mult<x_T, y_T>;
+
+    // The weights are ports, and hold 0 or +-2^e only: hex_lb_shift_sums.
+    static const bool shift_weights = false;
+};
+
+constexpr unsigned hex_lb_clog2(unsigned n) { return n <= 1 ? 0 : 1 + hex_lb_clog2((n + 1) / 2); }
+
+template <class T> struct hex_lb_signed;
+template <int W, int I, ap_q_mode Q, ap_o_mode O, int N> struct hex_lb_signed<ap_fixed<W, I, Q, O, N>> {
+    static const bool value = true;
+};
+template <int W, int I, ap_q_mode Q, ap_o_mode O, int N> struct hex_lb_signed<ap_ufixed<W, I, Q, O, N>> {
+    static const bool value = false;
+};
+
+// The sums of hex_lb_pixel_mac for weights that are read from ports and are 0 or +-2^e (in w_T, a signed
+// ap_fixed whose lowest bit is the smallest power): a shifter for each product, no multiplier.
+//
+// No product is negated. With ~x = -x - 1, a weight -2^e gives -x * 2^e = ~x * 2^e + 2^e: the inverter goes
+// in front of the shifter, and the 2^e of the negative weights are one sum per filter, the same for every pixel.
+template <typename CONFIG_T, class ring_T, class w_T, class b_T, class rval>
+void hex_lb_shift_sums(
+    const ring_T ring_sum[CONFIG_T::num_weight_rows * CONFIG_T::n_chan],
+    const w_T    weights[CONFIG_T::num_weight_rows * CONFIG_T::n_chan * CONFIG_T::n_filt],
+    const b_T    bias[CONFIG_T::n_filt],
+    rval         res_out[CONFIG_T::n_filt]
+) {
+    #pragma HLS INLINE
+    constexpr unsigned N_IN = CONFIG_T::num_weight_rows * CONFIG_T::n_chan, Cout = CONFIG_T::n_filt;
+    constexpr unsigned W = w_T::width, E = hex_lb_clog2(W), X = ring_T::width + 1;  // with a sign bit
+    constexpr unsigned S = X + W + hex_lb_clog2(N_IN) + 1;
+    // in units of (lowest bit of ring_T) * (lowest bit of w_T)
+    typedef ap_fixed<S, S - (ring_T::width - ring_T::iwidth) - (w_T::width - w_T::iwidth)> sum_T;
+    typedef typename CONFIG_T::accum_t acc_T;
+Filter:
+    for (unsigned o = 0; o < Cout; o++) {
+        #pragma HLS UNROLL
+        ap_int<S> sum = 0;
+        ap_uint<S> negated = 0;
+    Shift:
+        for (unsigned i = 0; i < N_IN; i++) {
+            #pragma HLS UNROLL
+            ap_uint<W> w;
+            w.range(W - 1, 0) = weights[i * Cout + o].range(W - 1, 0);
+            const bool minus = w[W - 1];
+            // 2^j is a single 1 in bit j, -2^j is 1 from bit j up: bit j is set and bit j - 1 is not
+            ap_uint<E> e = 0;
+            for (unsigned j = 1; j < W; j++) {
+                #pragma HLS UNROLL
+                if (w[j] && !w[j - 1]) e |= ap_uint<E>(j);
+            }
+            ap_uint<ring_T::width> bits;
+            bits.range(ring_T::width - 1, 0) = ring_sum[i].range(ring_T::width - 1, 0);
+            ap_int<X> x = bits;
+            if (hex_lb_signed<ring_T>::value) x[X - 1] = bits[ring_T::width - 1];
+            if (minus) x = ~x;
+            if (w == 0) x = 0;
+            sum += ap_int<X + W>(x) << e;
+            if (minus) negated += ap_uint<W>(1) << e;
+        }
+        sum_T total;
+        total.range(S - 1, 0) = ap_int<S>(sum + ap_int<S>(negated)).range(S - 1, 0);
+        const acc_T acc = (acc_T)total + (acc_T)bias[o];
+        res_out[o] = (rval)acc;
+    }
+}
+// Only compiled for the layers that use it: the types of the others may have no bits to read.
+template <bool SHIFT> struct hex_lb_shift {
+    template <typename CONFIG_T, class ring_T, class w_T, class b_T, class rval>
+    static void sums(const ring_T *, const w_T *, const b_T *, rval *) {
+        #pragma HLS INLINE
+    }
+};
+template <> struct hex_lb_shift<true> {
+    template <typename CONFIG_T, class ring_T, class w_T, class b_T, class rval>
+    static void sums(const ring_T *ring_sum, const w_T *weights, const b_T *bias, rval *res_out) {
+        #pragma HLS INLINE
+        hex_lb_shift_sums<CONFIG_T, ring_T, w_T, b_T, rval>(ring_sum, weights, bias, res_out);
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -205,6 +284,11 @@ RingSumK:
         }
     }
 
+    if (CONFIG_T::shift_weights) {
+        hex_lb_shift<CONFIG_T::shift_weights>::template sums<CONFIG_T, ring_T, w_T, b_T, rval>(
+            ring_sum, weights, bias, res_out);
+        return;
+    }
     acc_T acc[Cout];
     #pragma HLS ARRAY_PARTITION variable=acc complete
     for (unsigned o = 0; o < Cout; o++) {

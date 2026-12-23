@@ -1082,10 +1082,10 @@ def test_a_conversion_with_an_unregistered_backend_stops(tmp_path, io_type):
     register_hex_gather_layers("Vitis")
     grid = keras.Input((6, 6, 1))
     patched = patch_model_for_hls(keras.Model(grid, hgly.Conv2d(2, 1, name="c")(grid)))
-    config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Quartus")
+    config = hls4ml.utils.config_from_keras_model(patched, granularity="name", backend="Catapult")
     with pytest.raises(ValueError, match="c_linebuffer: the hexagonal layers are not registered"):
         hls4ml.converters.convert_from_keras_model(
-            patched, hls_config=config, io_type=io_type, backend="Quartus",
+            patched, hls_config=config, io_type=io_type, backend="Catapult",
             output_dir=str(tmp_path / "prj"),
         )  # fmt: skip
 

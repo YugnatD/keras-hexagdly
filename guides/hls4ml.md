@@ -13,15 +13,19 @@ the whole gathered tensor. A worked example, from training to RTL co-simulation:
 - [`io_parallel`, for small grids](#io_parallel-for-small-grids)
 - [3D layers](#3d-layers)
 - [Continual mode: one frame at a time](#continual-mode-one-frame-at-a-time)
+- [Weights that change while the circuit runs](#weights-that-change-while-the-circuit-runs)
 - [Accumulator width](#accumulator-width)
+- [What hls4ml 1.4 adds](#what-hls4ml-14-adds)
 - [Other backends and split models](#other-backends-and-split-models)
 - [Checking the RTL](#checking-the-rtl)
 
 ## Quick start
 
-Needs **hls4ml >= 1.3.0** (`pip install keras-hexagdly[hls]`; 1.3.0 and 1.3.1 are the versions tested, and
-`register_hex_gather_layers` stops with a message on an older one: hls4ml 1.2 does not register the Keras
-handlers of the hex layers by itself and its C simulations of these kernels came out all zeros).
+Needs **hls4ml 1.3 or 1.4** (`pip install keras-hexagdly[hls]`; 1.3.0, 1.3.1 and 1.4.0 are the versions tested, and
+`register_hex_gather_layers` stops with a message on any other: the export goes through internals of hls4ml that a new
+version can change, and 1.2 does not register the Keras handlers of the hex layers by itself and its C simulations of
+these kernels came out all zeros). Take 1.4 when you can: the circuits are the same, and it
+[does more with these layers](#what-hls4ml-14-adds).
 
 ```python
 import hls4ml
@@ -262,6 +266,62 @@ RTL co-simulation gave the values of the Keras model on 40 consecutive frames, i
 - A co-simulation opens a file per port. Beyond 1024 ports, raise the limit first (`ulimit -n 65536`), or it stops on
   `Error on TV file`.
 
+## Weights that change while the circuit runs
+
+With hls4ml 1.4, the weights of a hexagonal convolution can be ports of the circuit instead of constants: the same
+bitstream then runs other weights, for another field, another night or another training. `loadable_weights` declares
+them, with **the values that a port can be given**:
+
+```python
+from keras_hexagdly.hls4ml_ext import loadable_weights
+
+config = hls4ml.utils.config_from_keras_model(hls_ready, granularity="name", backend="Vitis")
+for layer in config["LayerName"].values():
+    layer.update(ReuseFactor=1, ParallelizationFactor=24 * 24)
+loadable_weights(config, hls_ready, "conv", hgly.PowerOfTwo(largest=-1, smallest=-7))  # 0, or +-1/128 ... +-1/2
+```
+
+- **The values are `PowerOfTwo(largest, smallest)` or a type such as `"fixed<8,1>"`.** The accumulator and the result are
+  sized for the largest sums that these values can give, not for those of the weights in the model, which are only the
+  first ones: any weights of the declared range give the values of Keras. A model whose weights do not fit is refused.
+- **`bias="fixed<...>"` makes the bias a port too.** Without it, the bias stays a constant.
+- It needs `io_type="io_parallel"`, `backend="Vitis"` and `ReuseFactor=1`. Pooling and the other layers do not change.
+- The C simulation computes with the weights of the model.
+
+**The weights are kept in banks**, by the wrapper that hls4ml generates around the synthesized circuit:
+
+```python
+from hls4ml.contrib.parameter_banks import package
+
+hls_a.build(csim=False, synth=True)         # hls_a, hls_b: two models, converted with the same settings
+package(hls_a, n_banks=2, banks=[hls_a, hls_b])   # prj/parameter_banks: the Verilog to put in the design
+```
+
+Its input `bank_id` chooses the weights, and its ports `ld_*` write one weight per cycle in a bank. In RTL simulation, a
+convolution of 2 filters on an 8x8 grid, one frame per cycle at 4 ns, gave the 7,680 values of Keras for three models:
+two in the banks, and a third loaded in place of the first.
+
+- **Weights are switched and loaded between frames only**: the wrapper waits until the circuit is empty. In that
+  simulation a switch cost 17 cycles (68 ns), and loading the 20 weights, then switching, 37 (148 ns). A load asked for
+  while the circuit runs is refused (`ld_reject`) and changes nothing. The frames that come in the meantime have to be
+  kept in front of the circuit, or are lost.
+- **A continual layer keeps its frames through a switch**: the first output after it already uses the new weights on
+  every frame, without a warm-up.
+
+**What it costs.** A constant ±2^-k is only wires; a loaded one is a shifter, and its sums cannot be simplified. For one
+`(5, 1)` layer over 144 pixels, 4-bit input, one frame per cycle at 4 ns, on an Artix-7 (`xc7a200tfbg676-3`), with 0
+wrong values in the RTL co-simulation of 40 frames:
+
+| weights | LUT | FF | DSP | latency (cycles) | slack (ns) |
+|---|---|---|---|---|---|
+| constant, ±2^-k | 11 890 | 26 121 | 0 | 4 | +0.084 |
+| loaded, `PowerOfTwo(-1, -4)` | 40 371 | 43 658 | 0 | 13 | +0.127 |
+| loaded, `PowerOfTwo(-1, -7)` | 46 883 | 46 958 | 0 | 15 | +0.096 |
+| loaded, 5 bits | 32 610 | 41 188 | 740 (all) | 9 | -1.890: too slow |
+
+Four filters with `PowerOfTwo(-1, -7)` took 203 597 LUT in synthesis, against 40 162 with constants: more than this part
+has. **Load the weights of the few filters that need it, and keep the others constant**, in a layer of their own.
+
 ## Accumulator width
 
 The accumulator of an exported hex convolution keeps, by default, the fractional bits of the finer of the
@@ -306,9 +366,36 @@ multiplication that is not built) should lower the difference, which was not mea
 off by default and meant for checking that the firmware does what the trained model does; the
 `AccumPrecision` of a single layer is available when only some layers need it.
 
+## What hls4ml 1.4 adds
+
+The hexagonal layers give the same Verilog with hls4ml 1.3.1 and 1.4.0: the version changes what can be built around
+them, not their cost. With 1.4:
+
+- [Weights that change while the circuit runs](#weights-that-change-while-the-circuit-runs).
+- **Branches with different input quantizers**, in `io_stream` too: see the
+  [quantization guide](quantization.md#export-to-hls4ml-the-types-derived-by-hls4ml).
+- **Recurrent layers after a hexagonal one**: `LSTM` and `SimpleRNN`, in addition to `GRU`. With 1.3.1 the `LSTM` did not
+  compile, and the `SimpleRNN` was left out of the firmware without a message. Do not name the layer `recurrent`: the
+  C++ would not compile.
+- **`Conv2DTranspose`** after a hexagonal layer, and **`Strategy="Fused"`** for the `Dense` layers at the end.
+- **`backend="VitisUnified"`**, for a whole board (ZCU102, KV260, Alveo): see
+  [other backends](#other-backends-and-split-models).
+- **Place and route from Python**: `hls_model.build(synth=True, pnr=True)` runs Vivado to the end, and the report has the
+  final figures under `VivadoImplReport`. Two convolutions, a pooling and a `Dense` on a 10x8 grid took 21 320 LUT with
+  0.30 ns to spare at 5 ns (`xc7a200tfbg676-3`), where Vitis HLS had estimated 33 619 LUT.
+
+In `io_stream`, `config["Flows"] = ["vitis:fifo_depth_optimization"]` sizes the FIFOs between the layers from a
+co-simulation, with 1.3 as well (it needs `input_data_tb` and Vitis HLS during the conversion). On that same network it
+brought them from 80 places to 2 after the first convolution, and the estimated memories from 41 to 17 BRAM_18K. The RTL
+gave the same values.
+
+`tests/test_hls4ml_1_4_csim.py` compares these layers with Keras.
+
 ## Other backends and split models
 
-The layers also export with `backend="VivadoAccelerator"` (checked in C simulation only).
+The layers also export with `backend="VivadoAccelerator"`, and with `backend="VitisUnified"` of hls4ml 1.4, which replaces
+it for the ZCU102, the KV260 and the Alveo boards. Both were checked in C simulation only, not on a board. hls4ml 1.4 warns
+that `Vivado` and `VivadoAccelerator` will be removed: start new designs with `Vitis` or `VitisUnified`.
 
 A Vitis model can be split with hls4ml's `MultiModelGraph.from_model_graph(hls_model, [names])`, at a hex layer too
 (`conv1_linebuffer`...). To stitch the parts in Vivado and simulate the result, four things of hls4ml 1.3.0 get in

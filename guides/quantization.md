@@ -205,17 +205,17 @@ What it needs:
   `Heterogenous quantization for activations is only supported with IOType=io_parallel`. In `io_parallel` they work,
   one bit width per pixel and channel included, and the C simulation equals Keras exactly. The weights may have a
   bit width per element in both.
-- hls4ml 1.3.0: the export relies on one of its private functions (`_produce_kif`, in
+- hls4ml 1.3 or 1.4: the export relies on one of its private functions (`_produce_kif`, in
   `optimizer/passes/bit_exact.py`).
 
 `tests/test_hls_bit_exact_csim.py` compares the C simulation with Keras for a convolution, a max pooling, and a chain
 with ring sharing, strides and a `QDense` head: exactly equal.
 
-**Branches.** When several layers read one tensor, each through its own input quantizer, hls4ml alone stops in
-`io_stream` on "Heterogenous quantization for activations". `register_hex_gather_layers` makes it merge the
-quantizers that are equal, HGQ2's own layers included. They have to be equal once trained too: give the
-branches the same `iq_conf` with `trainable=False`. Different ones still stop the conversion, with a warning
-that names them.
+**Branches.** Several layers can read one tensor, each through its own input quantizer. With hls4ml 1.4 the quantizers
+can differ. hls4ml 1.3 alone stops in `io_stream` on "Heterogenous quantization for activations":
+`register_hex_gather_layers` makes it merge the quantizers that are equal, HGQ2's own layers included, and warns about
+the others, which still stop the conversion. With 1.3, then, give the branches the same `iq_conf` with
+`trainable=False`, so that they stay equal in training.
 
 ## Export to hls4ml, the types set by hand
 

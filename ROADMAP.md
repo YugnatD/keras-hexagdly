@@ -138,8 +138,6 @@ is what the quantization notebook does in six cells.
   particularly if `BetaPID` is used to aim at a firmware size. Done for the reuse factor 1: with
   `parallelization_factor=1` (one output position, what the line-buffer kernel computes per iteration) eight
   layers synthesise to 0.54-0.76 LUT per EBOP (see `guides/quantization.md`). Open: reuse factors above 1.
-* **Different input quantizers on two branches.** Equal ones are merged for hls4ml; different ones (bit
-  widths trained apart) still have no `io_stream` export.
 
 ## Known limits and open questions
 
@@ -160,16 +158,23 @@ is what the quantization notebook does in six cells.
 * **`PowerOfTwo`** (0.7.3): one power per weight. A sum of two (3/4 = 1 - 1/4) would come closer to a float weight for
   one more addition; not tried. Its loss of accuracy was measured on imitated filters only, not on a real task.
 * **Mixed precision** is not supported by HGQ2 on the TensorFlow backend.
-* **ReLU in hls4ml 1.3**: a `keras.layers.ReLU` becomes `nnet::thresholded_relu` with a threshold of type
-  `ap_ufixed<2,32>` (the bit-exact flow's fallback for a zero parameter); the comparison `in > theta` is then true
-  for negative inputs, hidden when a saturating quantizer follows, visible with an unsigned wrapping result.
-  Worked around in `patch_model_for_hls` (`Activation("relu")`); worth reporting to hls4ml.
-* **`hls4ml`**: the export needs >= 1.3.0 (extra `hls`, checked at registration); no upper bound, 1.3.0 and 1.3.1 are the
-  versions tested, and the bit-exact flow is reached through a private function (`_produce_kif`). A CI job on the
-  newest hls4ml would catch a break early. Why 1.2 fails (all-zero C simulations) was not investigated.
+* **ReLU in hls4ml 1.3** (1.4 writes a plain `nnet::relu`): a `keras.layers.ReLU` becomes `nnet::thresholded_relu` with
+  a threshold of type `ap_ufixed<2,32>` (the bit-exact flow's fallback for a zero parameter); the comparison
+  `in > theta` is then true for negative inputs, hidden when a saturating quantizer follows, visible with an unsigned wrapping result.
+  Worked around in `patch_model_for_hls` (`Activation("relu")`), for as long as 1.3 is supported.
+* **`hls4ml`**: the export needs 1.3 or 1.4 (extra `hls`, checked at registration; 1.3.0, 1.3.1 and 1.4.0 tested), and the
+  bit-exact flow is reached through a private function (`_produce_kif`). A new version can break it, as 1.4.0 did: a
+  scheduled CI job without the upper bound would show it early. hls4ml 1.4 warns that its `Vivado` backend will be removed:
+  the templates of the hexagonal layers are written for it, and shared with `Vitis`. Why 1.2 fails (all-zero C
+  simulations) was not investigated.
+* **`loadable_weights`** (0.7.3): `io_parallel`, `Vitis` and `ReuseFactor=1` only. The wrapper of hls4ml switches and loads
+  weights when the circuit is empty; a wrapper that switches between two frames of a stream, without a gap, is not
+  written. Another way to compute the sums, not tried: tables in LUT RAM that are written when the weights change
+  (distributed arithmetic). On paper it takes about half the LUTs of the shifters, for any 8-bit weights, and some 32
+  cycles to fill the tables.
 * **`hgq2`**: versions 0.1.6, 0.1.9 and 0.2.0 were tested; 0.2.0 needs Keras >= 3.15, hence Python >= 3.11, and
   cannot be imported with Keras 3.16, so the extra `qat` limits Keras. 0.3.0 (December 2026) needs Keras >= 3.16
-  and `quantizers` >= 2.1, which hls4ml 1.3 refuses: to try once hls4ml accepts it.
+  and `quantizers` >= 2.1, which hls4ml 1.3 and 1.4 refuse: to try once hls4ml accepts it.
 * Python 3.11 and the real GitHub CI were not run before the 0.7.0 work.
 * A model frozen with a nested model cannot go through `patch_model_for_hls`, and the keys of `types` of a
   nested model carry a `<nested>/` prefix.

@@ -5,8 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [0.7.3] - 2026-12-23
 
-Models that read a stream frame by frame, weights that are powers of two, `io_parallel`, a faster PyTorch, and right
-EBOPs and accumulators for the FPGA export. **Three results change without a change of code** (see Fixed):
+Models that read a stream frame by frame, weights that are powers of two or that change while the circuit runs,
+`io_parallel`, hls4ml 1.4, a faster PyTorch, and right EBOPs and accumulators for the FPGA export. **Three results
+change without a change of code** (see Fixed):
 
 - the EBOPs of the quantized layers with `share_neighbors` are lower, so a `beta` or a target tuned on them has to be
   set again;
@@ -27,6 +28,15 @@ EBOPs and accumulators for the FPGA export. **Three results change without a cha
   ±1/128 ... ±1/2): products that are shifts, without a DSP. In the EBOPs such a weight counts for one bit, and for none
   when it is 0. Four filters over 144 pixels took 40,000 LUT, instead of 70,000 and 288 DSP with 5-bit weights
   (`guides/quantization.md`).
+- **hls4ml 1.4** (1.3 still works). The circuits are the same; with 1.4, branches with different input quantizers,
+  `LSTM`, `SimpleRNN` and `Conv2DTranspose` after a hexagonal layer, the `Fused` strategy for the `Dense` layers and
+  `backend="VitisUnified"` can be used, each checked in C simulation against Keras, as well as `build(pnr=True)`
+  (`guides/hls4ml.md`). The extra `hls`
+  stops below 1.5, and `register_hex_gather_layers` says so when it finds a version that was not tested.
+- **`loadable_weights`: weights that are ports of the circuit**, for one bitstream with several sets of weights, or new
+  ones loaded while it runs (hls4ml 1.4, `io_parallel`). The types are sized for any weights of a declared range, powers of
+  two or fixed-point. In RTL simulation, three models gave the values of Keras in one circuit.
+  Such weights cost: about four times the LUTs of constant powers of two over 144 pixels (`guides/hls4ml.md`).
 - **`parallelization_factor` on the quantized convolutions**: how many output positions the EBOPs count, as
   in HGQ2's convolutions. The default, -1, is every position, as before; 1 is the hardware of the `io_stream`
   export, one multiplier bank for all of them, and makes layers of different grids comparable. In logic
@@ -35,7 +45,7 @@ EBOPs and accumulators for the FPGA export. **Three results change without a cha
 - **Two branches that quantize the same tensor the same way can be exported to hls4ml** (`io_stream`), with
   the hexagonal layers and with HGQ2's own. hls4ml stopped on "Heterogenous quantization for activations";
   the only way out was one quantizer before the branches, whose layers then no longer counted their EBOPs.
-  When the quantizers differ, a warning names them before hls4ml stops.
+  When the quantizers differ, a warning names them before hls4ml 1.3 stops; 1.4 exports them.
 - `check_hls_config` warns when the result types left to `auto` add up from one layer to the next, as they do
   in a model without HGQ2 quantizers, and gives the width that each layer reaches (see the `auto` results
   below).

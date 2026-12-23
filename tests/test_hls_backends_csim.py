@@ -1,4 +1,4 @@
-"""The hex layers with the other ways of hls4ml to build a project: the VivadoAccelerator backend,
+"""The hex layers with the other ways of hls4ml to build a project: the backends for whole boards,
 and a model split into sub-graphs (MultiModelGraph). C simulation against Keras."""
 
 import shutil
@@ -50,10 +50,13 @@ def convert(tmp_path, patched, backend, io_type="io_stream", **kwargs):
     )
 
 
-def test_vivado_accelerator_equals_keras(tmp_path):
-    register_hex_gather_layers("Vitis")  # any of the three names covers the three backends
+@pytest.mark.parametrize("backend", ["VivadoAccelerator", "VitisUnified"])
+def test_a_backend_for_a_whole_board_equals_keras(tmp_path, backend):
+    if backend.lower() not in hls4ml.backends.get_available_backends():
+        pytest.skip(f"{backend} is not in this hls4ml")
+    register_hex_gather_layers("Vitis")  # any of the names covers them all
     patched, data, expected = network()
-    hls_model = convert(tmp_path, patched, "VivadoAccelerator", board="zcu102")
+    hls_model = convert(tmp_path, patched, backend, board="zcu102")
     hls_model.compile()
     np.testing.assert_allclose(hls_model.predict(data), expected, atol=2e-3)
 

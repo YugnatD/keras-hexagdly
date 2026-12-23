@@ -992,6 +992,67 @@ def hex_reuse_config(config, model, max_mac_block=_MAX_MAC_BLOCK, verbose=True):
     return config
 
 
+def loadable_weights(config, model, layers, values, bias=None):
+    """Make the weights of hexagonal convolutions ports of the circuit, which can be changed while
+    it runs, instead of constants.
+
+    ``config`` is what ``config_from_keras_model(model, granularity="name", backend="Vitis")``
+    returned, ``model`` the patched model, ``layers`` a name or a list of names (those of your
+    layers, ``"hex"`` for ``hex_linebuffer``) and ``values`` what a port can be given:
+
+    * ``PowerOfTwo(largest, smallest)``: 0 or a power of two. A product is then a shifter;
+    * a signed or unsigned fixed-point type, ``"fixed<8,1>"``: a product is then a multiplier.
+
+    ``bias`` is a type for the bias, which stays a constant when it is None. The accumulator and the
+    result are sized for the largest sums that these values can give, not for the weights of the
+    model: those are only the first ones, and what the C simulation computes with.
+
+    It needs hls4ml 1.4, ``io_type="io_parallel"``, ``backend="Vitis"`` and ``ReuseFactor=1``.
+    ``hls4ml.contrib.parameter_banks.package`` then puts the synthesized circuit behind banks of
+    weights, one of which is selected (see the guide). Weights that are constants cost much less:
+    each product is only wires and an addition.
+
+    Mutates and returns ``config``.
+    """
+    exponents = getattr(values, "config", None)
+    if isinstance(exponents, dict) and {"largest", "smallest"} <= set(exponents):
+        largest, smallest = exponents["largest"], exponents["smallest"]
+        integer = max(largest + 2, 1)  # -2**largest ... 2**largest, and at least the sign bit
+        weights = {
+            "precision": f"fixed<{integer - smallest},{integer}>",
+            "power_of_two": [largest, smallest],
+        }
+    else:
+        weights = {"precision": str(values)}
+    declared = {"mac_weights": weights}
+    if bias is not None:
+        declared["mac_bias"] = {"precision": str(bias)}
+    for entry in declared.values():
+        if _parse_fixed(entry["precision"]) is None:
+            raise ValueError(
+                "loadable_weights takes a PowerOfTwo(largest, smallest) or a fixed-point type such "
+                f"as 'fixed<8,1>', got {entry['precision']!r}."
+            )
+    convolutions = {
+        layer.name: layer
+        for layer in model.layers
+        if getattr(layer, "mac_weights", None) is not None
+    }
+    for name in [layers] if isinstance(layers, str) else layers:
+        found = next((n for n in (name, f"{name}_linebuffer") if n in convolutions), None)
+        if found is None:
+            raise ValueError(
+                f"{name!r} is not a hexagonal convolution of this model, which has "
+                f"{sorted(convolutions)}. The model is the one patch_model_for_hls returned."
+            )
+        entry = config.setdefault("LayerName", {}).setdefault(found, {})
+        entry["LoadableWeights"] = {role: dict(one) for role, one in declared.items()}
+        if not isinstance(entry.get("Precision"), dict):
+            entry["Precision"] = {"result": entry.get("Precision", "auto")}
+        entry["Precision"].update({role: one["precision"] for role, one in declared.items()})
+    return config
+
+
 def apply_quantized_types(config, model, types, accumulator="exact", wide="ap_fixed<32,12>"):
     """Put the ``ap_fixed`` types ``freeze`` computed into an hls4ml config.
 
